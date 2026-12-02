@@ -110,7 +110,8 @@ pub struct Window {
     /// there the column ids are the column titles.
     pub table_column_order: BTreeMap<String, Vec<String>>,
     pub performance_cpus_expanded: bool,
-    /// Show each GPU on its own instead of the grouped view.
+    /// No longer read: each GPU always has its own tab. Kept so files that carry it load without
+    /// an unknown key.
     pub gpus_separated: bool,
     /// The main window was maximized when it was last shown; it opens maximized again.
     pub maximized: bool,

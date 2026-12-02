@@ -72,6 +72,10 @@ curl -fsSL https://tekikaito.github.io/tmop/install.sh | sh
 - **Find what is using a file:** if a file cannot be moved or deleted because it is open, choose *Find what's using a file…* in the *More* menu (the dots) or on *Processes*, then type, browse to or drop the file. TMOP lists the programs that have it open, each with *Show in Processes* and *End task*. Only files are checked; on Linux and macOS without administrator rights only your own processes are.
 - **Find out what fills your disk:** go to *Disk Space* and start a scan.
 - **Check your laptop battery's health:** *Power & Freq* shows a *Battery health* tile with the full charge against the design capacity (in percent and Wh) and the cycle count, where the system reports them.
+- **See how much power your processor draws (Windows):** *Performance → Power* graphs the CPU package, its cores and its integrated graphics in watts, with the average, the peak and the energy used since TMOP started; on battery a dashed line shows the whole machine's draw. *Power & Freq* has a *Package power* tile and a *Power history* graph. No driver and no administrator rights are needed (see [Good to know](#good-to-know)).
+- **Catch thermal throttling:** on *Benchmarks*, *Run sustained* holds the single-thread and the all-threads CPU tests for 20 s each, long enough for the processor to leave its short boost and heat up. Each card then says whether the speed held or how far it fell (*throttled* below 95% of the starting speed), its graph shows the speed over the 20 s, and the details compare the first seconds with the last: speed, clock, package power, and the hottest CPU reading, where TMOP can read them. *Run all* still runs only the quick tests; from the command line, `--bench=sustained` starts the sustained ones.
+- **Watch paging:** *Performance → Memory* graphs hard faults (reads from disk to resolve a page fault) and the pages read from disk per second (Windows).
+- **Compare the integrated and the discrete GPU:** on a PC with two or more GPUs, each GPU has its own tab on *Performance* and *Summary* (*GPU 0 · Discrete*, *GPU 1 · Integrated*); they are never combined into one. On Windows each GPU is labelled integrated, discrete or external as the driver reports it, and the integrated GPU's power comes from the processor's graphics rail.
 - **See which programs start with your computer, which apps are installed** and a lot more in the
   menu on the left.
 - **Open the small desktop monitor** with the *Popout* button at the bottom left.
@@ -260,8 +264,10 @@ showing zeros.
 | Graphics card | ✔ with engines (3D, copy, video …) | AMD and NVIDIA (with NVIDIA's own driver), with engines where the driver reports them; Intel (i915 from Linux 5.19, xe from 6.11) with engines, counted from the programs TMOP may read (without root your own, where the desktop, browsers and games run; as root all of them) | Usage and memory, no engines |
 | Clock speeds | ✔ | ✔ | Intel Macs; none on Apple Silicon |
 | Temperatures (*Thermals*) | ✔ | ✔ | — |
-| GPU temperature (*Performance → GPU*, *Thermals*) | GPU temperature where the graphics driver reports one to Windows (WDDM 2.4 or newer, the figure Task Manager shows) (on a laptop, not while the card is idle and drives no display); NVIDIA also through NVML while the GPU detail is open; hot spot and memory (junction) temperatures only from HWiNFO with *Shared Memory Support* on | AMD (amdgpu: GPU, hot spot, memory), Intel (xe: GPU package and memory; i915: GPU package, on cards that report it), NVIDIA (NVML: GPU) | — |
+| GPU temperature (*Performance → GPU*, *Thermals*) | GPU temperature where the graphics driver reports one to Windows (WDDM 2.4 or newer, the figure Task Manager shows) (on a laptop, not while the card is idle and drives no display); NVIDIA also through NVML while the GPU detail is open; hot spot and memory (junction) temperatures from the maker's driver library (NVIDIA NVAPI, Intel IGCL, AMD ADL) under the same rule; an Intel processor's integrated graphics through Intel Dynamic Tuning; otherwise from HWiNFO with *Shared Memory Support* on | AMD (amdgpu: GPU, hot spot, memory), Intel (xe: GPU package and memory; i915: GPU package, on cards that report it), NVIDIA (NVML: GPU) | — |
 | Power & Freq | ✔ power plans | Battery, governor, power profile | Battery and power settings |
+| Power draw (*Performance → Power*, *Power & Freq*) | CPU package, cores and integrated graphics where Windows publishes the processor's energy meter (most Intel PCs); the whole machine from the battery while it discharges | — | — |
+| Hard faults and pages read from disk (*Performance → Memory*) | ✔ | — | — |
 | Processes: end task, end tree, suspend, priority | ✔ | ✔ (raising priority needs root; no *Realtime*) | ✔ (no *Realtime*) |
 | Processes: *Tree view* (parent and child processes) | ✔ | ✔ | ✔ |
 | Processes: *Run new task* | ✔ opens programs, documents and addresses like the Run dialog | ✔ programs, started without a shell | ✔ programs, started without a shell |
@@ -331,8 +337,8 @@ the PC.
 - `tmop --version` (or `-V`) prints the version, `tmop --help` (or `-h`) lists the options. Both
   print to the terminal and exit without opening a window. An unknown option starting with `--`
   is reported the same way and ends with exit code 2.
-- `tmop --dump` prints two samples of CPU, memory, disk, network, GPU and the biggest processes
-  and exits. On Windows it prints into the console it was started from.
+- `tmop --dump` prints two samples of CPU, memory, paging, disk, network, GPU, temperatures, power
+  and the biggest processes and exits. On Windows it prints into the console it was started from.
 - `tmop --page=<id>`, `--screenshot=<file.png>` and the other options are in `tmop --help`.
 - On Linux, TMOP without an X11 or Wayland session (no `DISPLAY` or `WAYLAND_DISPLAY`, for
   example over plain SSH) says so in one line and exits with code 1.
@@ -455,17 +461,30 @@ command also expects the fork's GitHub Pages site with `install.sh`).
   port goes in `~/.ssh/config` under a `Host` entry, whose name you then enter as the host. The
   user on the server needs access to Docker (for example by being in the `docker` group).
 - **Container terminals:** a shell opened on a container's *Terminal* tab has `TMOP_SESSION` set to a random value; closing the tab (or TMOP) sends SIGHUP to the processes that carry it, like closing a terminal window, so nothing you leave running there outlives the tab unless it ignores SIGHUP (for example under `nohup`).
-- **CPU temperature on Windows:** Windows itself only reports the firmware's ACPI zones. For the
-  CPU's own sensor (AMD Ryzen Tctl/Tdie or the Intel package), install the free
-  [PawnIO](https://pawnio.eu) driver (x64 PCs only), switch on *Settings → General → CPU temperature through
-  PawnIO* and run TMOP as administrator. It is off by default. Some anti-cheat software refuses
+- **CPU temperature on Windows:** Windows itself only reports the firmware's ACPI zones. On most
+  Intel laptops, TMOP reads the CPU package (and the integrated graphics) from *Intel Dynamic
+  Tuning Technology*, the Intel service the laptop maker installs (`ipfsvc`), as your normal user
+  and without a driver. Set `TMOP_DISABLE_INTEL_DTT=1` to keep TMOP from asking it. Elsewhere,
+  and for AMD Ryzen (Tctl/Tdie), install the free [PawnIO](https://pawnio.eu) driver (x64 PCs
+  only), switch on *Settings → General → CPU temperature through PawnIO* and run TMOP as
+  administrator; when on, it comes first. It is off by default. Some anti-cheat software refuses
   to run beside PawnIO. TMOP also reads HWiNFO's sensors when *Shared Memory Support* is on there.
   The PawnIO modules TMOP carries are LGPL-2.1-or-later (licence and source in `assets/pawnio`).
 - **GPU temperature on Windows:** TMOP shows the temperature the graphics driver reports to
   Windows, without administrator rights. On a laptop (a PC with a battery) a graphics card that
   is idle and drives no display is not asked, so it can power down; it shows its last reading for
-  30 s, then none. Hot spot and memory junction temperatures are not part
-  of that report; TMOP shows them when HWiNFO runs with *Shared Memory Support* on.
+  30 s, then none. Hot spot and memory (junction) temperatures come from the driver's own library
+  under the same rule: NVAPI for NVIDIA (through calls NVIDIA does not document; RTX 50 cards
+  report no hot spot), IGCL for Intel Arc, ADL for AMD (not yet checked on an AMD card). Without
+  them, TMOP takes them from HWiNFO when it runs with *Shared Memory Support* on.
+- **Power on Windows:** TMOP reads the processor's own energy counters (RAPL) as Windows
+  publishes them in its Energy Meter performance counters, without a driver, HWiNFO or
+  administrator rights. The *Power* card appears once a reading arrives. Where the firmware
+  publishes no meter (some AMD and ARM PCs), only the battery's discharge rate is shown, and only
+  while on battery. A rail the meter does not report (often memory) is left out, not shown as 0 W.
+  The figures were checked on an Intel laptop; channel names on AMD, ARM and multi-socket PCs are
+  untested, and a channel TMOP does not recognise is listed by its name. A dedicated NVIDIA GPU's
+  board power comes from NVML while the GPU detail is open.
 - Otherwise, run TMOP as your normal user. On Linux and macOS some details (other users' processes, socket
   owners, protected folders, on Linux the Intel graphics usage of other users' programs) need root or, on macOS, *Full Disk Access*; TMOP says so where it
   matters. After updating TMOP on macOS, remove it from *Full Disk Access* and add it again:

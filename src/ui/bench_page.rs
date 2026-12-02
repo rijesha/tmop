@@ -8,7 +8,7 @@ use super::theme;
 use super::widgets::{self, card, tracked_text, Button, Icon};
 use super::{App, FrameData};
 use crate::metrics::Series;
-use crate::pro::bench::{BenchResult, Progress, Test};
+use crate::pro::bench::{sustain_text, BenchResult, Progress, Sustain, Test};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, RichText, Sense};
 use super::widgets::ScrollArea029 as _;
 use std::path::PathBuf;
@@ -48,14 +48,33 @@ pub struct BenchUi {
     pub run_start: Option<Instant>,
 }
 
+/// A temperature in the unit the user chose, as [`App::temp`] writes it.
+fn temp_text(c: f32, fahrenheit: bool) -> String {
+    if fahrenheit {
+        format!("{:.0} \u{b0}F", super::to_fahrenheit(c))
+    } else {
+        format!("{c:.0} \u{b0}C")
+    }
+}
+
+/// The sub line of a sustained test's card: how much of its starting speed it kept.
+fn kept_text(s: &Sustain) -> String {
+    if s.throttled() {
+        format!("Slowed to {:.0}% of its starting speed", s.held_pct)
+    } else {
+        format!("Held its speed ({:.0}%)", s.held_pct)
+    }
+}
+
 /// `mm:ss` of a duration.
 fn clock(d: Duration) -> String {
     let s = d.as_secs();
     format!("{:02}:{:02}", s / 60, s % 60)
 }
 
-/// Room the header toolbar needs: the folder field with its label, "Clear history" and "Run all".
-const TOOLBAR_W: f32 = 600.0;
+/// Room the header toolbar needs: the folder field with its label, "Clear history", "Run
+/// sustained" and "Run all".
+const TOOLBAR_W: f32 = 730.0;
 /// Gaps below the run card and above the history table.
 const RUN_GAP: f32 = 16.0;
 const TABLE_GAP: f32 = 4.0;
@@ -88,10 +107,8 @@ impl App {
         let prog = self.bench.progress();
         if running {
             let in_run = prog.queue.len() + usize::from(prog.running.is_some());
-            if self.bench_ui.run_total == 0 {
-                self.bench_ui.run_total = Test::ALL.len();
-            }
-            self.bench_ui.run_total = self.bench_ui.run_total.max(in_run);
+            // The run's own count, also for a run started from the command line.
+            self.bench_ui.run_total = self.bench_ui.run_total.max(prog.total).max(in_run);
             self.bench_ui.run_start.get_or_insert_with(Instant::now);
         } else {
             self.bench_ui.run_total = 0;
@@ -114,8 +131,15 @@ impl App {
         toolbar(ui, tools, |ui| {
             if running {
                 cancel = Button::danger("Cancel").show(ui, &pal).clicked();
-            } else if Button::primary("Run all").show(ui, &pal).clicked() {
-                run = Some(Test::ALL.to_vec());
+            } else {
+                if Button::primary("Run all").show(ui, &pal).on_hover_text("The quick tests, a few seconds each").clicked() {
+                    run = Some(Test::QUICK.to_vec());
+                }
+                let secs = Test::SUSTAINED.iter().map(|t| t.budget().as_secs()).sum::<u64>();
+                let tip = format!("Both CPU tests held for 20 s each ({secs} s in all): long enough for the processor to leave its boost and heat up, so thermal throttling shows");
+                if Button::ghost("Run sustained").show(ui, &pal).on_hover_text(tip).clicked() {
+                    run = Some(Test::SUSTAINED.to_vec());
+                }
             }
             ui.add_enabled_ui(!running, |ui| clear = Button::ghost("Clear history").show(ui, &pal).clicked());
             if mono_input(ui, &mut self.bench_ui.folder, "Folder for the disk test file", 260.0, &pal).changed() {
@@ -167,13 +191,17 @@ impl App {
                     });
                     let cols = [Col::text("Finished", 170.0), Col::text("Test", 220.0), Col::num("Result", 140.0), Col::text("Details", 400.0)];
                     let key = |i: usize| format!("{}{}", hist[i].when, hist[i].test.id());
+                    let fahrenheit = self.settings.fahrenheit();
                     let cell = |i: usize, col: usize| -> Cell {
                         let r = &hist[i];
                         match col {
                             0 => Cell::new(&r.when).mono().color(pal.text_faint),
                             1 => Cell::new(r.test.title()).dot(test_color(fd, r.test)),
                             2 => Cell::new(format!("{} {}", format_value(r.test, r.value), r.test.unit())),
-                            _ => Cell::new(&r.detail).dim(&pal),
+                            _ => match &r.sustain {
+                                Some(s) => Cell::new(format!("{} \u{b7} {}", r.detail, sustain_text(s, |c| temp_text(c, fahrenheit)))).dim(&pal),
+                                None => Cell::new(&r.detail).dim(&pal),
+                            },
                         }
                     };
                     table::show(ui, table_rect, "bench-table", &pal, &cols, &order, &mut self.bench_ui.table, &key, &cell, &mut self.icons);
@@ -207,7 +235,7 @@ impl App {
         let pal = fd.pal;
         card(p, rect, &pal);
         let Some(t) = prog.running else {
-            empty_state(p, rect, &pal, "Run all tests, or a single test from its card. Each test is time-bounded and can be cancelled.");
+            empty_state(p, rect, &pal, "Run all quick tests, the sustained CPU tests (20 s each, to catch throttling), or a single test from its card. Each test is time-bounded and can be cancelled.");
             if !prog.message.is_empty() {
                 p.text(pos2(rect.center().x, rect.center().y + 24.0), Align2::CENTER_CENTER, &prog.message, theme::mono(12.0), pal.text_faint);
             }
@@ -231,15 +259,25 @@ impl App {
             let current_left = t.budget().mul_f32((1.0 - prog.fraction).clamp(0.0, 1.0));
             let remaining = prog.queue.iter().fold(current_left, |acc, q| acc + q.budget());
             let mut items = vec![("Elapsed", clock(elapsed)), ("Remaining", format!("~{}", clock(remaining)))];
-            // The board's readings only: a GPU's would not be the CPU's.
-            if let Some(c) = fd.snap.thermal.board_max_c() {
+            // The CPU's own reading, else the board's: a GPU's would not be the CPU's.
+            if let Some(c) = super::cpu_temp_c(fd.snap) {
                 items.push(("CPU temp", self.temp(c)));
             }
-            let mut y = inner.top() + 6.0;
+            // Under a CPU load, what throttling moves: the clock and the package power.
+            if t.group() == "cpu" {
+                if let Some(mhz) = fd.snap.cpu.current_mhz.filter(|_| self.caps.clocks) {
+                    items.push(("Clock", format!("{:.2} GHz", mhz as f32 / 1000.0)));
+                }
+                if let Some(w) = fd.snap.power.package_w {
+                    items.push(("Package", crate::metrics::power::watts_text(w)));
+                }
+            }
+            let step = if items.len() > 4 { 22.0 } else { 26.0 };
+            let mut y = inner.top() + if items.len() > 4 { 0.0 } else { 6.0 };
             for (k, v) in items {
                 p.text(pos2(text_right + 24.0, y + 9.0), Align2::LEFT_CENTER, k, theme::ui(13.0), pal.text_faint);
                 p.text(pos2(inner.right(), y + 9.0), Align2::RIGHT_CENTER, v, theme::mono(13.0), pal.text);
-                y += 26.0;
+                y += step;
             }
         }
         let left = center.x + 52.0 + 24.0;
@@ -274,15 +312,22 @@ impl App {
         }
         let hist: Vec<&BenchResult> = self.bench.history.iter().filter(|h| h.test == t).collect();
         let latest = hist.last().copied();
+        // How the latest sustained run held up.
+        let held = latest.and_then(|l| l.sustain.as_ref());
         let clip = p.with_clip_rect(r.shrink(1.0));
         let (x, w) = (r.left() + 16.0, r.width() - 32.0);
 
-        // Label and state.
-        tracked_text(&clip, pos2(x, r.top() + 14.0), Align2::LEFT_TOP, &t.short().to_uppercase(), theme::semibold(11.0), pal.text_faint, 0.14);
+        // State, and the label in the room left of it.
         let (state, state_color) = if is_running {
             ("running", pal.accent)
         } else if queued {
             ("queued", pal.text_faint)
+        } else if let Some(s) = held {
+            if s.throttled() {
+                ("throttled", st.warn)
+            } else {
+                ("steady", st.ok)
+            }
         } else if latest.is_some_and(|l| l.buffered) {
             // Direct I/O was refused: the value may include the OS cache (the details say so).
             ("buffered", st.warn)
@@ -291,7 +336,9 @@ impl App {
         } else {
             ("", pal.text_faint)
         };
-        clip.text(pos2(r.right() - 16.0, r.top() + 14.0), Align2::RIGHT_TOP, state, theme::ui(11.0), state_color);
+        let state_rect = clip.text(pos2(r.right() - 16.0, r.top() + 14.0), Align2::RIGHT_TOP, state, theme::ui(11.0), state_color);
+        let label_room = Rect::from_min_max(r.min, pos2(if state.is_empty() { r.right() - 16.0 } else { state_rect.left() - 6.0 }, r.top() + 32.0));
+        tracked_text(&clip.with_clip_rect(label_room.intersect(clip.clip_rect())), pos2(x, r.top() + 14.0), Align2::LEFT_TOP, &t.short().to_uppercase(), theme::semibold(11.0), pal.text_faint, 0.14);
 
         // Value: the live reading while running, else the latest result.
         let live = if is_running { prog.live.last().map(|v| format_value(t, *v as f64)) } else { None };
@@ -307,8 +354,10 @@ impl App {
             }
         }
 
-        // Sub line: the change since the previous run, else what the test does.
+        // Sub line: for a sustained test how much of its speed it kept; else the change since the
+        // previous run, else what the test does.
         let sub = match hist.as_slice() {
+            _ if !is_running && held.is_some() => held.map(kept_text).unwrap_or_default(),
             [.., prev, last] if prev.value.abs() > f64::EPSILON => {
                 let pct = (last.value - prev.value) / prev.value * 100.0;
                 let sign = if pct < 0.0 { "\u{2212}" } else { "+" };
@@ -316,8 +365,13 @@ impl App {
             }
             _ => t.description().to_string(),
         };
-        // Trend: the live samples while running, else the history, oldest to newest.
-        let values: Vec<f32> = if is_running { prog.live.clone() } else { hist.iter().map(|h| h.value as f32).collect() };
+        // Trend: the live samples while running; after a sustained test its speed over the 20 s,
+        // where throttling shows as a fall; else the history, oldest to newest.
+        let values: Vec<f32> = match held {
+            _ if is_running => prog.live.clone(),
+            Some(s) if s.curve.len() >= 2 => s.curve.clone(),
+            _ => hist.iter().map(|h| h.value as f32).collect(),
+        };
         // Without a trend below it, the sub line may take the trend's room as a second line.
         let sub_rows = if values.len() >= 2 { 1 } else { 2 };
         widgets::text_wrapped(&clip, pos2(x, r.top() + 66.0), &sub, theme::ui(12.0), pal.text_faint, w, sub_rows);
@@ -343,7 +397,10 @@ impl App {
         }
         let resp = match self.bench.best(t) {
             Some(b) if !running => {
-                let note = if latest.is_some_and(|l| l.buffered) { format!("\nLatest: {}", crate::pro::bench::BUFFERED_NOTE) } else { String::new() };
+                let mut note = if latest.is_some_and(|l| l.buffered) { format!("\nLatest: {}", crate::pro::bench::BUFFERED_NOTE) } else { String::new() };
+                if let Some(s) = held {
+                    note.push_str(&format!("\nLatest: {}", sustain_text(s, |c| self.temp(c))));
+                }
                 resp.on_hover_text(format!("Best {} {}{note}", format_value(t, b), t.unit()))
             }
             _ => resp,

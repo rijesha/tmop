@@ -200,13 +200,33 @@ pub struct Collector {
     wddm_temps: HashMap<String, (Instant, f32)>,
     /// Opt-in PawnIO CPU temperature (closed while the Settings switch is off).
     pawnio: super::pawnio::Source,
+    /// Intel Dynamic Tuning's CPU package and integrated-graphics temperatures (Intel only).
+    dtt: super::dtt::Dtt,
+    /// The integrated graphics' temperature Dynamic Tuning read this sample, for `gpu_adapters`.
+    dtt_gfx: Option<f32>,
+    /// The GPU makers' libraries (NVAPI, IGCL, ADL): hot spot and memory temperatures.
+    vendor_sensors: super::gpu_vendor::Sensors,
+    /// Their last readings per GPU (adapter id -> when, readings), for while it is idle.
+    vendor_temps: HashMap<String, (Instant, Vec<super::gpu_vendor::Reading>)>,
     /// The disks read directly, until PDH's PhysicalDisk counters have shown traffic.
     disk_ioctl: Option<DiskIoctl>,
     /// PDH's PhysicalDisk counters reported traffic once, so they work and the fallback is off.
     pdh_disk_proven: bool,
     disk_models: DiskModels,
     disk_spaces: DiskSpaces,
+    /// Watts of the Energy Meter channels from their cumulative counters.
+    energy: super::power::EnergyMeter,
+    /// The battery's last rate (W) and whether it was discharging, read every [`BATTERY_PERIOD`].
+    battery: Option<(Instant, Option<f32>, bool)>,
+    /// Integrated or discrete, per GPU id: asked once per GPU (DXCore).
+    gpu_kinds: HashMap<String, GpuKind>,
 }
+
+/// A PDH counter's value for each of its instances, by instance name.
+type Instances = Vec<(String, f64)>;
+
+/// How often the battery's rate is read; it changes slowly and the driver averages it anyway.
+const BATTERY_PERIOD: Duration = Duration::from_secs(5);
 
 /// How often the physical disks are listed again (one plugged in or removed).
 const DISK_LIST_PERIOD: Duration = Duration::from_secs(30);
@@ -524,6 +544,14 @@ impl Collector {
             ("cpu_perf_total", r"\Processor Information(_Total)\% Processor Performance"),
             ("cpu_perf", r"\Processor Information(*)\% Processor Performance"),
             ("cpu_freq", r"\Processor Information(_Total)\Processor Frequency"),
+            // The processor's RAPL energy counters (Energy Metering Interface): cumulative
+            // picowatt-hours and the time of the reading in ms, per channel. Absent on machines
+            // whose firmware publishes no meter.
+            ("emi_energy", r"\Energy Meter(*)\Energy"),
+            ("emi_time", r"\Energy Meter(*)\Time"),
+            // Hard faults: reads from disk to resolve page faults, and the pages they brought in.
+            ("mem_page_reads", r"\Memory\Page Reads/sec"),
+            ("mem_pages_in", r"\Memory\Pages Input/sec"),
         ]);
         Self {
             seq: 0,
@@ -540,11 +568,44 @@ impl Collector {
             nvml: None,
             wddm_temps: HashMap::new(),
             pawnio: super::pawnio::Source::default(),
+            dtt: super::dtt::Dtt::default(),
+            dtt_gfx: None,
+            vendor_sensors: super::gpu_vendor::Sensors::default(),
+            vendor_temps: HashMap::new(),
             disk_ioctl: None,
             pdh_disk_proven: false,
             disk_models: DiskModels::default(),
             disk_spaces: DiskSpaces::default(),
+            energy: super::power::EnergyMeter::default(),
+            battery: None,
+            gpu_kinds: HashMap::new(),
         }
+    }
+
+    /// Power from the Energy Meter channels (`emi`: the Energy and Time counters, by instance)
+    /// and the battery's rate, which stands for the machine's draw while it runs on battery.
+    fn power(&mut self, snap: &mut Snapshot, emi: Option<(Instances, Instances)>) {
+        let mut sources = Vec::new();
+        if let Some((energy, time)) = emi {
+            let channels = self.energy.update(&energy, &time);
+            super::power::apply_channels(&mut snap.power, &channels);
+            match channels.len() {
+                0 => {}
+                1 => sources.push("Energy Meter: 1 channel".to_string()),
+                n => sources.push(format!("Energy Meter: {n} channels")),
+            }
+        }
+        if self.battery.is_none_or(|b| b.0.elapsed() >= BATTERY_PERIOD) {
+            let (w, discharging) = battery_rate();
+            self.battery = Some((Instant::now(), w, discharging));
+        }
+        if let Some((_, w, discharging)) = self.battery {
+            super::power::apply_battery(&mut snap.power, w, discharging);
+            if w.is_some() {
+                sources.push("battery".to_string());
+            }
+        }
+        snap.power.sources = sources.join(" \u{b7} ");
     }
 
     /// Each GPU and, while [`gpu_detail`] is on, its processes and sensors. WDDM's counters are the
@@ -553,6 +614,14 @@ impl Collector {
         // Re-listed now and then: LUIDs change with a driver reset or an eGPU.
         if self.dxgi.as_ref().is_none_or(|d| d.0.elapsed() >= DXGI_PERIOD) {
             let (listed, displays) = dxgi_adapters();
+            // Asked once per GPU: whether it is integrated does not change.
+            self.gpu_kinds.retain(|id, _| listed.iter().any(|k| k.0 == *id));
+            for (id, ..) in &listed {
+                if !self.gpu_kinds.contains_key(id) {
+                    let kind = parse_luid(id).map_or(GpuKind::Unknown, |(high, low)| gpu_kind(high, low));
+                    self.gpu_kinds.insert(id.clone(), kind);
+                }
+            }
             self.dxgi = Some((Instant::now(), listed, displays, has_battery()));
         }
         let detail = gpu_detail();
@@ -586,6 +655,14 @@ impl Collector {
             listed
         };
         let (mut adapters, processes) = fold_adapters(known, &uses, &mem, detail);
+        for a in &mut adapters {
+            a.kind = self.gpu_kinds.get(&a.id).copied().unwrap_or_default();
+        }
+        // The processor's graphics rail is the integrated GPU's power, when there is just one.
+        let mut integrated = adapters.iter_mut().filter(|a| a.kind == GpuKind::Integrated);
+        if let (Some(a), None, Some(w)) = (integrated.next(), integrated.next(), snap.power.graphics_w) {
+            a.power_w = Some(w);
+        }
         if detail {
             let nvml = self.nvml.get_or_insert_with(Nvml::load);
             if let Some(n) = nvml {
@@ -594,15 +671,34 @@ impl Collector {
         }
         // Temperatures, best source first: NVML (above, only while the GPU detail is shown, as
         // before), the driver's own report to Windows by LUID (what Task Manager shows; asked
-        // only of a GPU at work, see `wddm_poll`), then HWiNFO by name.
+        // only of a GPU at work, see `wddm_poll`), the GPU maker's library under the same rule
+        // (hot spot and memory), Intel Dynamic Tuning for the integrated GPU, then HWiNFO by name.
         let now = Instant::now();
         self.wddm_temps.retain(|id, _| adapters.iter().any(|a| a.id == *id));
+        self.vendor_temps.retain(|id, _| adapters.iter().any(|a| a.id == *id));
         // Both refreshed with the GPU list (every DXGI_PERIOD); unknown counts as a laptop.
         let (displays, battery) = self.dxgi.as_ref().map_or((None, true), |d| (Some(&d.2), d.3));
         for a in &mut adapters {
-            let last = self.wddm_temps.get(&a.id).copied();
             let drives_display = displays.is_some_and(|d| d.contains(&a.id));
-            let reading = match wddm_poll(&a.engines, battery, drives_display, last.map(|l| now.saturating_duration_since(l.0))) {
+            let poll = |at: Option<Instant>| wddm_poll(&a.engines, battery, drives_display, at.map(|t| now.saturating_duration_since(t)));
+            let vendor = match poll(self.vendor_temps.get(&a.id).map(|v| v.0)) {
+                TempPoll::Ask => {
+                    let r = parse_luid(&a.id).map(|luid| self.vendor_sensors.read(luid, &a.name)).unwrap_or_default();
+                    if r.is_empty() {
+                        self.vendor_temps.remove(&a.id);
+                    } else {
+                        self.vendor_temps.insert(a.id.clone(), (now, r.clone()));
+                    }
+                    r
+                }
+                TempPoll::Keep => self.vendor_temps.get(&a.id).map(|v| v.1.clone()).unwrap_or_default(),
+                TempPoll::Drop => {
+                    self.vendor_temps.remove(&a.id);
+                    Vec::new()
+                }
+            };
+            let last = self.wddm_temps.get(&a.id).copied();
+            let reading = match poll(last.map(|l| l.0)) {
                 TempPoll::Ask => {
                     let c = parse_luid(&a.id).and_then(|(high, low)| wddm_temperature(high, low));
                     match c {
@@ -620,6 +716,14 @@ impl Collector {
             if let Some(c) = reading {
                 a.offer_temp(GpuTempKind::Gpu, c, "WDDM");
             }
+            for (kind, c, source) in vendor {
+                a.offer_temp(kind, c, source);
+            }
+        }
+        // Dynamic Tuning's graphics domain is the integrated GPU's, when there is just one.
+        let mut integrated = adapters.iter_mut().filter(|a| a.kind == GpuKind::Integrated);
+        if let (Some(a), None, Some(c)) = (integrated.next(), integrated.next(), self.dtt_gfx) {
+            a.offer_temp(GpuTempKind::Gpu, c, "Intel DTT");
         }
         offer_hwinfo_temps(&mut adapters, &self.hwinfo.gpu);
         snap.thermal.gpu = gpu_thermal(&adapters);
@@ -643,6 +747,7 @@ impl Collector {
         snap.disk.available = true;
         let mut pdh_disk = None;
         let mut pdh_disks_each = Vec::new();
+        let mut emi = None;
         if let Some(pdh) = &self.pdh {
             super::cost::time(super::cost::Part::Pdh, || pdh.collect());
             // Disk
@@ -652,6 +757,13 @@ impl Collector {
             pdh_disks_each = pdh_disks(&pdh.array("disk_idle_each"), &pdh.array("disk_read_each"), &pdh.array("disk_write_each"));
             let pagefile_size = snap.memory.swap_total.unwrap_or(0);
             snap.memory.swap_used = pdh.value("pagefile").map(|pct| (pct / 100.0 * pagefile_size as f64) as u64);
+            // Rates: none on the first collection.
+            let rate = |key: &str| pdh.value(key).filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as f32);
+            snap.memory.hard_faults_ps = rate("mem_page_reads");
+            snap.memory.pages_in_ps = rate("mem_pages_in");
+            if pdh.counters.contains_key("emi_energy") && pdh.counters.contains_key("emi_time") {
+                emi = Some((pdh.array("emi_energy"), pdh.array("emi_time")));
+            }
             // GPU
             let engines = pdh.array("gpu_engine");
             if !engines.is_empty() {
@@ -703,6 +815,8 @@ impl Collector {
             snap.cpu.current_mhz = snap.cpu.base_mhz.or(snap.cpu.current_mhz);
         }
         self.thermal(&mut snap);
+        // Before the GPUs: an integrated GPU's power is the processor's graphics rail.
+        self.power(&mut snap, emi);
         if let Some((engines, gpu_mem, gpu_shared)) = gpu_counters {
             super::cost::time(super::cost::Part::Gpu, || self.gpu_adapters(&mut snap, &engines, &gpu_mem, gpu_shared));
         }
@@ -816,16 +930,26 @@ impl Collector {
                 Err(super::hwinfo::Error::Parse(e)) => self.hwinfo.status = format!("unreadable ({e})"),
             }
         }
+        // CPU temperature, best first: PawnIO (when switched on), Intel Dynamic Tuning (no rights
+        // needed), HWiNFO.
         let (pawnio_cpu, pawnio) = self.pawnio.sample(super::pawnio::enabled());
-        snap.thermal.cpu_source = if pawnio_cpu.is_some() { Some("PawnIO".into()) } else { self.hwinfo.cpu.as_ref().map(|_| "HWiNFO".into()) };
-        snap.thermal.cpu = pawnio_cpu.or_else(|| self.hwinfo.cpu.clone());
+        let (dtt_cpu, dtt_gfx, dtt) = self.dtt.sample();
+        self.dtt_gfx = dtt_gfx;
+        let (cpu, source) = match (pawnio_cpu, dtt_cpu) {
+            (Some(p), _) => (Some(p), Some("PawnIO")),
+            (None, Some(c)) => (Some(("CPU Package".to_string(), c)), Some("Intel DTT")),
+            (None, None) => (self.hwinfo.cpu.clone(), self.hwinfo.cpu.as_ref().map(|_| "HWiNFO")),
+        };
+        snap.thermal.cpu = cpu;
+        snap.thermal.cpu_source = source.map(str::to_string);
         let acpi = match snap.thermal.zones.len() {
             0 => "no zones".to_string(),
             1 => "1 zone".to_string(),
             n => format!("{n} zones"),
         };
         let pawnio = pawnio.map(|s| format!(" \u{b7} PawnIO: {s}")).unwrap_or_default();
-        snap.thermal.sources = format!("ACPI: {acpi}{pawnio} \u{b7} HWiNFO: {}", self.hwinfo.status);
+        let dtt = dtt.map(|s| format!(" \u{b7} Intel DTT: {s}")).unwrap_or_default();
+        snap.thermal.sources = format!("ACPI: {acpi}{pawnio}{dtt} \u{b7} HWiNFO: {}", self.hwinfo.status);
     }
 
     fn memory(&mut self, snap: &mut Snapshot) {
@@ -989,6 +1113,57 @@ fn has_battery() -> bool {
     unsafe { GetSystemPowerStatus(&mut st) }.is_err() || st.BatteryFlag != 128
 }
 
+/// The battery's rate in watts (positive while charging) and whether it is discharging, from
+/// `CallNtPowerInformation(SystemBatteryState)`; `(None, false)` without a battery or a rate.
+fn battery_rate() -> (Option<f32>, bool) {
+    use windows::Win32::System::Power::{SystemBatteryState, SYSTEM_BATTERY_STATE};
+    let mut bs = SYSTEM_BATTERY_STATE::default();
+    // SAFETY: the output buffer is a SYSTEM_BATTERY_STATE of the size passed.
+    let st = unsafe { CallNtPowerInformation(SystemBatteryState, None, 0, Some((&mut bs as *mut SYSTEM_BATTERY_STATE).cast()), std::mem::size_of::<SYSTEM_BATTERY_STATE>() as u32) };
+    if st.0 < 0 || !bs.BatteryPresent {
+        return (None, false);
+    }
+    (super::power::battery_watts(bs.Rate), bs.Discharging)
+}
+
+/// Where the GPU with LUID (`high`, `low`) sits, from DXCore's `IsIntegrated` and `IsDetachable`
+/// adapter properties: what the driver reports, so it needs no list of GPU names. dxcore.dll
+/// (Windows 10 2004 and later) is loaded at run time from System32, so TMOP still starts where it
+/// is missing; there, and for a driver that does not report the property, the kind is unknown.
+fn gpu_kind(high: i32, low: u32) -> GpuKind {
+    use std::ffi::c_void;
+    use windows::core::{s, w, Interface, GUID, HRESULT};
+    use windows::Win32::Foundation::LUID;
+    use windows::Win32::Graphics::DXCore::{DXCoreAdapterProperty, IDXCoreAdapter, IDXCoreAdapterFactory, IsDetachable, IsIntegrated};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    type Create = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
+    // SAFETY: DXCoreCreateAdapterFactory has the signature of `Create` (dxcore.h); the factory
+    // pointer it returns is owned by the interface wrapper, and the property buffer is one byte,
+    // the size of the boolean both properties are.
+    unsafe {
+        // The library stays loaded: it is asked once per GPU, and the interfaces live in it.
+        let Ok(lib) = LoadLibraryExW(w!("dxcore.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return GpuKind::Unknown };
+        let Some(f) = GetProcAddress(lib, s!("DXCoreCreateAdapterFactory")) else { return GpuKind::Unknown };
+        let create: Create = std::mem::transmute(f);
+        let mut raw = std::ptr::null_mut();
+        if create(&IDXCoreAdapterFactory::IID, &mut raw).is_err() || raw.is_null() {
+            return GpuKind::Unknown;
+        }
+        let factory = IDXCoreAdapterFactory::from_raw(raw);
+        let Ok(adapter) = factory.GetAdapterByLuid::<IDXCoreAdapter>(&LUID { LowPart: low, HighPart: high }) else { return GpuKind::Unknown };
+        let flag = |p: DXCoreAdapterProperty| {
+            let mut v = 0u8;
+            (adapter.IsPropertySupported(p) && adapter.GetProperty(p, 1, (&mut v as *mut u8).cast()).is_ok()).then_some(v != 0)
+        };
+        match (flag(IsIntegrated), flag(IsDetachable)) {
+            (Some(true), _) => GpuKind::Integrated,
+            (Some(false), Some(true)) => GpuKind::External,
+            (Some(false), _) => GpuKind::Discrete,
+            (None, _) => GpuKind::Unknown,
+        }
+    }
+}
+
 /// (driver name, physical memory size) of each display driver, from the display adapter class in
 /// the registry: `HardwareInformation.qwMemorySize`, or the 32-bit `HardwareInformation.MemorySize`
 /// of older drivers. What Task Manager shows as the dedicated memory size.
@@ -1054,9 +1229,9 @@ mod tests {
         assert_eq!(wddm_temperature(-1, 0xffff_fff0), None, "no such adapter");
     }
 
-    /// The collector as the app runs it (GPU detail and so NVML off): every GPU's temperature is
-    /// WDDM's or none, never another source's, and a plausible figure. Prints what this machine
-    /// reports and why (`--nocapture`).
+    /// The collector as the app runs it (GPU detail and so NVML off): every GPU's temperature
+    /// comes from WDDM, the maker's library, Intel Dynamic Tuning or HWiNFO, never NVML, and is a
+    /// plausible figure. Prints what this machine reports and why (`--nocapture`).
     #[test]
     fn collector_gpu_temperatures_without_nvml() {
         let (listed, displays) = dxgi_adapters();
@@ -1064,11 +1239,34 @@ mod tests {
         let mut c = Collector::new();
         let _ = c.collect();
         let (snap, _) = c.collect();
+        let allowed = ["WDDM", super::super::gpu_vendor::NVAPI, super::super::gpu_vendor::IGCL, super::super::gpu_vendor::ADL, "Intel DTT", "HWiNFO"];
         for a in &snap.gpu.adapters {
             println!("{} {}: {:?}", a.id, a.name, a.temps);
-            assert!(a.temps.iter().all(|t| t.source == "WDDM" || t.source == "HWiNFO"), "{:?}", a.temps);
+            assert!(a.temps.iter().all(|t| allowed.contains(&t.source)), "{:?}", a.temps);
             assert!(a.temps.iter().all(|t| t.c > 0.0 && t.c <= 200.0));
         }
+    }
+
+    /// Power, paging and GPU kinds as the collector reads them on this machine (`--nocapture`):
+    /// every figure is plausible, and a machine without a meter or battery reports none.
+    #[test]
+    fn collector_power_paging_and_gpu_kinds() {
+        let mut c = Collector::new();
+        let _ = c.collect();
+        std::thread::sleep(Duration::from_millis(1100));
+        let (snap, _) = c.collect();
+        let p = &snap.power;
+        println!("power {p:?}");
+        for w in [p.package_w, p.cores_w, p.graphics_w, p.dram_w, p.system_w].into_iter().flatten() {
+            assert!((0.0..10_000.0).contains(&w), "{p:?}");
+        }
+        assert!(p.package_wh.is_none_or(|wh| wh >= 0.0));
+        println!("hard faults {:?}/s, pages in {:?}/s", snap.memory.hard_faults_ps, snap.memory.pages_in_ps);
+        assert!(snap.memory.hard_faults_ps.is_none_or(|v| v >= 0.0) && snap.memory.pages_in_ps.is_none_or(|v| v >= 0.0));
+        for a in &snap.gpu.adapters {
+            println!("{} {}: {:?}, power {:?}", a.id, a.name, a.kind, a.power_w);
+        }
+        assert_eq!(gpu_kind(-1, 0xffff_fff0), GpuKind::Unknown, "no such adapter");
     }
 
     #[test]

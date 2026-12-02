@@ -6,6 +6,7 @@ use super::pro_pages::{fmt_span, list_row, page_layout, swatch_legend, tile_rect
 use super::theme::{self, with_alpha};
 use super::widgets::{self, draw_graph, tracked_text, Graph, GraphLine, Icon, ScrollArea029 as _};
 use super::{App, FrameData};
+use crate::metrics::power::{axis_ceiling, short_num, watts_text};
 use crate::metrics::Series;
 use crate::platform::Os;
 use crate::pro::power::{Battery, PowerInfo};
@@ -14,6 +15,18 @@ use std::time::Duration;
 
 /// Tiles are at least this wide.
 const TILE_W: f32 = 190.0;
+/// ... or this, where that keeps them all on one row (a laptop's seven at a usual width).
+const TILE_ONE_ROW_W: f32 = 168.0;
+
+/// The least tile width for `n` tiles across `area`: [`TILE_ONE_ROW_W`] where that fits them on
+/// one row, else [`TILE_W`], so one tile never wraps onto a row of its own for a few pixels.
+fn tile_min_w(area: Rect, n: usize) -> f32 {
+    if tile_rects(area, n, TILE_ONE_ROW_W).1 <= tile_rects(area, 1, TILE_W).1 {
+        TILE_ONE_ROW_W
+    } else {
+        TILE_W
+    }
+}
 
 impl App {
     pub fn power_page(&mut self, ui: &mut egui::Ui, fd: &FrameData<'_>) {
@@ -55,15 +68,20 @@ impl App {
             }
             tiles.push(core);
         }
+        // Where the processor's energy meter or the battery has given a reading.
+        let power = self.perf.power_seen;
+        if power {
+            tiles.push(power_tile(&s.power, fd.hist, fd.metric("power")));
+        }
         let (scheme, schemes) = crate::pro::power::scheme_words();
         tiles.push(StatTile::new(
             scheme,
             info.as_ref().map(|i| i.scheme_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "\u{2014}".into()),
             info.as_ref().map(|i| if i.schemes.is_empty() { format!("No {schemes} offered") } else { format!("{} {schemes} installed", i.schemes.len()) }).unwrap_or_else(|| "Reading power policy\u{2026}".into()),
         ));
-        let (_, tiles_h) = tile_rects(area, tiles.len(), TILE_W);
+        let (_, tiles_h) = tile_rects(area, tiles.len(), tile_min_w(area, tiles.len()));
         // A window too low for the cards scrolls instead of squeezing them to nothing.
-        let content_h = area.height().max(min_content_height(tiles_h, clocks));
+        let content_h = area.height().max(min_content_height(tiles_h, clocks, power));
         ui.scope_builder(egui::UiBuilder::new().max_rect(area).id_salt("power-scroll"), |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show_029(ui, [false, true], |ui| {
                 let (area, _) = ui.allocate_exact_size(vec2(area.width(), content_h), Sense::hover());
@@ -79,7 +97,7 @@ impl App {
         let p = ui.painter().clone();
         let clocks = self.caps.clocks;
         let (scheme, schemes) = crate::pro::power::scheme_words();
-        let (rects, tiles_h) = tile_rects(area, tiles.len(), TILE_W);
+        let (rects, tiles_h) = tile_rects(area, tiles.len(), tile_min_w(area, tiles.len()));
         for (i, (r, t)) in rects.iter().zip(tiles).enumerate() {
             stat_tile(&p, *r, &pal, &t.label, &t.value, &t.sub, t.bar, None);
             if let (0, Some(b)) = (i, battery) {
@@ -99,9 +117,17 @@ impl App {
 
         // Clock history and per-core clocks, then policy and plans.
         let rest = Rect::from_min_max(pos2(area.left(), area.top() + tiles_h + 14.0), area.max);
-        let low_h = (rest.height() * 0.45).clamp(LOW_MIN_H, 300.0);
+        // The power history gets a row of its own under the clocks, full width. The policy row
+        // grows with the page, but never into the least height of the rows above it.
+        let power = self.perf.power_seen;
+        let above = if clocks { MID_MIN_H + 14.0 } else { 0.0 } + if power { POWER_H + 14.0 } else { 0.0 };
+        let low_h = (rest.height() * 0.45).clamp(LOW_MIN_H, 300.0).min((rest.height() - above).max(LOW_MIN_H));
         let low_row = if clocks {
-            let rows = vsplit(rest, &[-1.0, low_h], 14.0);
+            let heights: &[f32] = if power { &[-1.0, POWER_H, low_h] } else { &[-1.0, low_h] };
+            let rows = vsplit(rest, heights, 14.0);
+            if power {
+                self.power_history(ui, rows[1], fd);
+            }
             let mid = hsplit(rows[0], &[3.0, 2.0], 14.0);
             self.clock_history(ui, mid[0], fd, base);
             let n = fd.smooth.per_core_mhz.len();
@@ -122,6 +148,10 @@ impl App {
                 Some(scale) if n > 0 => self.core_bars(ui, content, fd, scale),
                 _ => empty_state(&p, content, &pal, "This system does not report per-core clocks"),
             }
+            rows[rows.len() - 1]
+        } else if power {
+            let rows = vsplit(rest, &[-1.0, low_h], 14.0);
+            self.power_history(ui, rows[0], fd);
             rows[1]
         } else {
             Rect::from_min_size(rest.min, vec2(rest.width(), low_h))
@@ -205,15 +235,7 @@ impl App {
         let st = theme::status(&pal);
         let p = ui.painter().clone();
         let n = fd.hist.clock.values.len();
-        // From the sample times (#201): the oldest sample in view to the newest, plus one update,
-        // as `n` evenly spaced samples cover `n` updates.
-        let window = (fd.hist.clock.capacity.max(n).max(2) - 1) as f32;
-        let secs = match fd.hist.sample_clock().filter(|c| c.covers(n)) {
-            Some(c) => Some(c.span(n, window) as f32 + c.step()),
-            None => self.interval().map(|d| d.as_secs_f32() * n as f32),
-        };
-        let span = secs.map(|s| fmt_span(s.round() as u64)).filter(|_| n > 1);
-        let title = match span {
+        let title = match self.history_span(fd, &fd.hist.clock) {
             Some(s) => format!("Clock history \u{b7} {s}"),
             None => "Clock history".into(),
         };
@@ -266,6 +288,78 @@ impl App {
         swatch_legend(&p, &pal, pos2(graph.left(), content.bottom() - 8.0), &legend);
     }
 
+    /// How long `series` of the history covers ("4 min"), None before it has two samples: from
+    /// the sample times (#201), the oldest sample in view to the newest plus one update, as `n`
+    /// evenly spaced samples cover `n` updates.
+    fn history_span(&self, fd: &FrameData<'_>, series: &Series) -> Option<String> {
+        let n = series.values.len();
+        let window = (series.capacity.max(n).max(2) - 1) as f32;
+        let secs = match fd.hist.sample_clock().filter(|c| c.covers(n)) {
+            Some(c) => Some(c.span(n, window) as f32 + c.step()),
+            None => self.interval().map(|d| d.as_secs_f32() * n as f32),
+        };
+        secs.map(|s| fmt_span(s.round() as u64)).filter(|_| n > 1)
+    }
+
+    /// The "Power history" card: the CPU package, its cores and graphics, memory and the whole
+    /// machine (dashed) in watts, each rail once it has had a reading.
+    fn power_history(&self, ui: &egui::Ui, rect: Rect, fd: &FrameData<'_>) {
+        let pal = fd.pal;
+        let p = ui.painter().clone();
+        let (h, pw) = (fd.hist, &fd.snap.power);
+        let title = match self.history_span(fd, &h.power) {
+            Some(s) => format!("Power history \u{b7} {s}"),
+            None => "Power history".into(),
+        };
+        let content = section_card(&p, rect, &pal, &title, &pw.headline_w().map(watts_text).unwrap_or_default());
+        let graph = Rect::from_min_max(pos2(content.left() + 38.0, content.top() + 4.0), pos2(content.right(), content.bottom() - 28.0));
+        let has = |s: &Series| s.values.iter().any(|v| !v.is_nan());
+        let system = if pw.system_source == Some("battery discharge") { "System (battery)" } else { "System" };
+        let rails: Vec<(&str, &Series, Color32, bool)> = [
+            ("Package", &h.power, fd.metric("power"), false),
+            ("Cores", &h.power_cores, fd.metric("cpu"), false),
+            ("Graphics", &h.power_gfx, fd.metric("gpu"), false),
+            ("Memory", &h.power_dram, fd.metric("memory"), false),
+            (system, &h.power_system, pal.text_dim, true),
+        ]
+        .into_iter()
+        .filter(|r| has(r.1))
+        .collect();
+        let n = h.power.values.len();
+        if n < 2 || rails.is_empty() || graph.height() < 20.0 {
+            empty_state(&p, content, &pal, "Collecting samples\u{2026}");
+            return;
+        }
+        let top = widgets::eased(ui.ctx(), "power-watts-top", axis_ceiling(rails.iter().map(|r| r.1.max()).fold(0.0, f32::max)));
+        for k in 0..=4 {
+            let y = graph.bottom() - graph.height() * k as f32 / 4.0;
+            if k > 0 {
+                p.hline(graph.x_range(), y, egui::Stroke::new(1.0_f32, pal.grid));
+            }
+            let v = top * k as f32 / 4.0;
+            p.text(pos2(graph.left() - 8.0, y), Align2::RIGHT_CENTER, if k == 4 { format!("{} W", short_num(v)) } else { short_num(v) }, theme::mono(10.0), pal.text_faint);
+        }
+        // The scale of the full history, so the trace grows in from the right while it fills.
+        let px = graph.width() / (h.power.capacity.max(n).max(2) - 1) as f32;
+        for (i, (_, series, color, dashed)) in rails.iter().enumerate() {
+            let mut g = Graph::new(vec![GraphLine { series, color: *color, range: (0.0, top) }]);
+            g.regions = 1;
+            g.px_per_update = px;
+            g.bloom = 0.0;
+            g.markers = false;
+            g.smooth = self.settings.graphs.smooth_curves;
+            g.line_width = if i == 0 { 1.8 } else { 1.3 };
+            // One filled area: several would muddy each other.
+            g.fill = if i == 0 { 0.12 } else { 0.0 };
+            g.dashed = *dashed;
+            (g.phase, g.glide) = (fd.phase, fd.glide);
+            g.clock = fd.hist.sample_clock();
+            draw_graph(&p, graph, &g);
+        }
+        let legend: Vec<(&str, Swatch)> = rails.iter().map(|(label, _, c, dashed)| (*label, if *dashed { Swatch::Dashed(*c) } else { Swatch::Line(*c) })).collect();
+        swatch_legend(&p, &pal, pos2(graph.left(), content.bottom() - 8.0), &legend);
+    }
+
     /// One bar per logical processor (the fastest in orange) with a sparse axis below.
     fn core_bars(&self, ui: &mut egui::Ui, content: Rect, fd: &FrameData<'_>, max: f32) {
         let pal = fd.pal;
@@ -307,11 +401,31 @@ impl App {
 /// table's header and six rows); below that the page scrolls.
 const MID_MIN_H: f32 = 170.0;
 const LOW_MIN_H: f32 = 262.0;
+/// Height of the power history row.
+const POWER_H: f32 = 190.0;
 
-/// The page height that fits all cards: the tiles, then the clock row (where the OS has clocks)
-/// and the policy row, with the 14 px gaps.
-fn min_content_height(tiles_h: f32, clocks: bool) -> f32 {
-    tiles_h + 14.0 + if clocks { MID_MIN_H + 14.0 } else { 0.0 } + LOW_MIN_H
+/// The page height that fits all cards: the tiles, then the clock row (where the OS has clocks),
+/// the power row (where there is a power reading) and the policy row, with the 14 px gaps.
+fn min_content_height(tiles_h: f32, clocks: bool, power: bool) -> f32 {
+    tiles_h + 14.0 + if clocks { MID_MIN_H + 14.0 } else { 0.0 } + if power { POWER_H + 14.0 } else { 0.0 } + LOW_MIN_H
+}
+
+/// The "Package power" tile (the "System power" tile where only the battery measures): the
+/// figure now, what it covers, and a bar against the history's scale.
+fn power_tile(pw: &crate::metrics::PowerSample, h: &crate::metrics::History, color: Color32) -> StatTile {
+    let label = if pw.package_w.is_none() && pw.system_w.is_some() { "System power" } else { "Package power" };
+    let value = pw.headline_w().map(watts_text).unwrap_or_else(|| "\u{2014}".into());
+    let sub = match (pw.package_w, pw.cores_w, pw.system_w) {
+        (Some(_), Some(c), _) => format!("Cores {}", watts_text(c)),
+        (Some(_), None, _) => "CPU package".into(),
+        (None, _, Some(_)) => "Whole machine, from the battery".into(),
+        (None, _, None) => "No reading right now".into(),
+    };
+    let tile = StatTile::new(label, value, sub);
+    match pw.headline_w() {
+        Some(w) => tile.bar((w / axis_ceiling(h.power.max().max(h.power_system.max()).max(w))).min(1.0), color),
+        None => tile,
+    }
 }
 
 /// The "Fastest core" tile's sub line. A base clock of 0 is "not reported", never "0.00 GHz".
@@ -443,7 +557,22 @@ mod tests {
         assert_eq!(bar_scale(0.0, &[0.0, 0.0]), None);
         assert_eq!(bar_scale(0.0, &[2100.0, 2400.0]), Some(2400.0));
         assert_eq!(bar_scale(3000.0, &[2100.0]), Some(3000.0));
-        assert!(min_content_height(205.0, true) > min_content_height(205.0, false));
+        assert!(min_content_height(205.0, true, false) > min_content_height(205.0, false, false));
+        assert!(min_content_height(205.0, true, true) > min_content_height(205.0, true, false), "the power row adds its height");
+    }
+
+    #[test]
+    fn the_power_tile_says_what_it_measures() {
+        let h = crate::metrics::History::new(4);
+        let pkg = crate::metrics::PowerSample { package_w: Some(24.6), cores_w: Some(17.6), ..Default::default() };
+        let t = power_tile(&pkg, &h, Color32::YELLOW);
+        assert_eq!((t.label.as_str(), t.value.as_str(), t.sub.as_str()), ("Package power", "24.6 W", "Cores 17.6 W"));
+        assert_eq!(t.bar.map(|b| b.0), Some(24.6 / 40.0), "an empty history scales to the figure");
+        let battery = crate::metrics::PowerSample { system_w: Some(18.0), system_source: Some("battery discharge"), ..Default::default() };
+        let t = power_tile(&battery, &h, Color32::YELLOW);
+        assert_eq!((t.label.as_str(), t.value.as_str()), ("System power", "18.0 W"));
+        let none = power_tile(&crate::metrics::PowerSample::default(), &h, Color32::YELLOW);
+        assert_eq!((none.label.as_str(), none.value.as_str(), none.bar), ("Package power", "\u{2014}", None));
     }
 
     #[test]

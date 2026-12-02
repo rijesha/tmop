@@ -438,7 +438,7 @@ impl App {
             let resp = ui.interact(r, ui.scope_id().with(("res", &c.label)), Sense::click());
             if c.device == Device::Gpu {
                 kit::context_menu(&resp, |ui| {
-                    if let Some(m) = gpu_menu(ui, fd, self.perf.gpu_activity) {
+                    if let Some(m) = gpu_menu(ui, self.perf.gpu_activity) {
                         *go = Some(Go::GpuMenu(m));
                     }
                 });
@@ -784,7 +784,7 @@ impl App {
             let resp = ui.interact(r, ui.scope_id().with(("tile", *label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             if *dev == Device::Gpu {
                 kit::context_menu(&resp, |ui| {
-                    if let Some(m) = gpu_menu(ui, fd, self.perf.gpu_activity) {
+                    if let Some(m) = gpu_menu(ui, self.perf.gpu_activity) {
                         *go = Some(Go::GpuMenu(m));
                     }
                 });

@@ -22,21 +22,16 @@ const PROCESS_NARROW: [Col; 7] = [Col::text("Process", 92.0), Col::num("PID", 54
 /// Busiest first, as the demanding processes are what the table is opened for.
 const UTILIZATION_COL: usize = 3;
 
-/// What the GPU context menu asks for.
+/// What the GPU context menu asks for. There is no grouped view to switch to: each GPU always
+/// has its own tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuMenu {
-    Separated(bool),
     Activity(bool),
 }
 
 /// Fills a context menu of the GPU section.
-pub fn gpu_menu(ui: &mut egui::Ui, fd: &FrameData<'_>, activity: bool) -> Option<GpuMenu> {
+pub fn gpu_menu(ui: &mut egui::Ui, activity: bool) -> Option<GpuMenu> {
     let mut out = None;
-    let label = if fd.gpus_separated { "Show GPUs grouped" } else { "Show GPUs separately" };
-    let toggle = ui.add_enabled(fd.snap.gpu.adapters.len() >= 2, egui::Button::new(super::theme::button_text(label))).on_disabled_hover_text("TMOP found only one GPU");
-    if toggle.clicked() {
-        out = Some(GpuMenu::Separated(!fd.gpus_separated));
-    }
     if ui.button(super::theme::button_text(if activity { "Hide GPU activity" } else { "View GPU activity" })).clicked() {
         out = Some(GpuMenu::Activity(!activity));
     }
@@ -49,6 +44,15 @@ pub fn gpu_menu(ui: &mut egui::Ui, fd: &FrameData<'_>, activity: bool) -> Option
 /// "GPU 0 · NVIDIA GeForce RTX 4090".
 pub fn adapter_title(index: usize, a: &GpuAdapter) -> String {
     format!("GPU {index} \u{b7} {}", a.name)
+}
+
+/// "GPU 1 · Integrated": short enough for a device card or a chip, and says which GPU is the
+/// processor's; [`adapter_title`] where the system does not say.
+pub fn adapter_short_title(index: usize, a: &GpuAdapter) -> String {
+    match a.kind.label() {
+        Some(kind) => format!("GPU {index} \u{b7} {kind}"),
+        None => adapter_title(index, a),
+    }
 }
 
 fn opt<T>(v: Option<T>, f: impl FnOnce(T) -> String) -> String {
@@ -89,10 +93,6 @@ fn compare(a: &Line<'_>, b: &Line<'_>, col: usize) -> std::cmp::Ordering {
 impl App {
     pub fn apply_gpu_menu(&mut self, m: GpuMenu) {
         match m {
-            GpuMenu::Separated(on) => {
-                self.settings.window.gpus_separated = on;
-                self.settings_dirty = true;
-            }
             GpuMenu::Activity(on) => {
                 self.perf.gpu_activity = on;
                 if on {
@@ -134,7 +134,10 @@ impl App {
         let cell = |i: usize, col: usize| {
             let a = &s.adapters[i];
             Cell::new(match col {
-                0 => adapter_title(i, a),
+                0 => match a.kind.label() {
+                    Some(kind) => format!("{} ({kind})", adapter_title(i, a)),
+                    None => adapter_title(i, a),
+                },
                 1 => format!("{:.0}%", a.utilization_pct),
                 2 if narrow => opt(a.dedicated_used, |u| format_bytes(u as f64)),
                 2 => match (a.dedicated_used, a.dedicated_total) {
@@ -193,6 +196,14 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_titles_name_the_kind() {
+        let mut a = GpuAdapter { name: "Intel(R) Iris(R) Xe Graphics".into(), ..Default::default() };
+        assert_eq!(adapter_short_title(1, &a), "GPU 1 \u{b7} Intel(R) Iris(R) Xe Graphics", "unknown kind: the name");
+        a.kind = crate::metrics::GpuKind::Integrated;
+        assert_eq!(adapter_short_title(1, &a), "GPU 1 \u{b7} Integrated");
+    }
 
     #[test]
     fn engine_text_lists_those_at_work() {

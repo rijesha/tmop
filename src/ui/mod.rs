@@ -261,11 +261,13 @@ pub enum Device {
     Disk,
     Network,
     Thermal,
+    /// Power draw: listed once a power reading was seen (see `PerfState::power_seen`).
+    Power,
     Docker,
 }
 
 impl Device {
-    pub const ALL: [Device; 7] = [Device::Cpu, Device::Memory, Device::Gpu, Device::Disk, Device::Network, Device::Thermal, Device::Docker];
+    pub const ALL: [Device; 8] = [Device::Cpu, Device::Memory, Device::Gpu, Device::Disk, Device::Network, Device::Thermal, Device::Power, Device::Docker];
     pub fn key(self) -> &'static str {
         match self {
             Device::Cpu => "cpu",
@@ -274,6 +276,7 @@ impl Device {
             Device::Network => "network",
             Device::Gpu => "gpu",
             Device::Thermal => "thermal",
+            Device::Power => "power",
             Device::Docker => "docker",
         }
     }
@@ -285,6 +288,7 @@ impl Device {
             Device::Network => "Network",
             Device::Gpu => "GPU",
             Device::Thermal => "Thermals",
+            Device::Power => "Power",
             Device::Docker => "Docker",
         }
     }
@@ -373,7 +377,7 @@ pub struct FrameData<'a> {
     pub show_self: bool,
     /// How long CPU and disk have been critical (see [`health::health`]).
     pub lasting: health::Lasting,
-    /// Show each GPU on its own: asked for, and there are at least two.
+    /// Show each GPU on its own: always, when there are at least two.
     pub gpus_separated: bool,
     /// Show each disk on its own: asked for, and there are at least two.
     pub disks_separated: bool,
@@ -394,7 +398,7 @@ impl FrameData<'_> {
 #[derive(Clone, Debug, Default)]
 pub struct Launch {
     pub start_page: Option<Page>,
-    /// cpu, memory, gpu, disk, network, thermal or docker
+    /// cpu, memory, gpu, disk, network, thermal, power or docker
     pub start_device: Option<String>,
     pub popout_only: bool,
     /// Start recording at launch: (folder, seconds).
@@ -1387,6 +1391,9 @@ impl App {
             self.last_sample_t = t;
             self.pro.inv.history.update(rows, dt, interval);
             self.perf.note_temperature(snap.thermal.max_c());
+            self.perf.note_power(&snap.power);
+            // A sustained benchmark reports what the clock, temperature and power did meanwhile.
+            self.bench.observe(snap.cpu.current_mhz.map(|m| m as f32), cpu_temp_c(snap), snap.power.package_w);
         }
     }
 
@@ -1455,7 +1462,8 @@ impl App {
         }
         let smooth = self.smooth.clone();
         let lasting = self.pressure.update(&snap, now);
-        let gpus_separated = self.settings.window.gpus_separated && snap.gpu.adapters.len() >= 2;
+        // Each GPU is a tab of its own: an integrated and a discrete GPU are never folded together.
+        let gpus_separated = snap.gpu.adapters.len() >= 2;
         let disks_separated = self.settings.window.disks_separated && snap.disk.drives.len() >= 2;
         // Only where it is shown: elsewhere a hybrid laptop's discrete GPU stays free to power down.
         crate::metrics::set_gpu_detail((gpus_separated || self.perf.gpu_activity) && self.page == Page::Performance && self.device == Device::Gpu);
@@ -1593,6 +1601,12 @@ impl App {
 /// °C as °F.
 pub(crate) fn to_fahrenheit(c: f32) -> f32 {
     c * 9.0 / 5.0 + 32.0
+}
+
+/// The processor's temperature: its own sensor where one is read, else the hottest board sensor
+/// (an ACPI zone), which on most laptops follows the processor. Never a GPU's.
+pub(crate) fn cpu_temp_c(snap: &Snapshot) -> Option<f32> {
+    snap.thermal.cpu.as_ref().map(|c| c.1).or_else(|| snap.thermal.board_max_c())
 }
 
 #[cfg(test)]

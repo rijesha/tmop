@@ -1,5 +1,6 @@
 //! Benchmarks: CPU (single and all threads), memory bandwidth and latency, disk
-//! sequential write/read and random 4K reads.
+//! sequential write/read and random 4K reads; and, run on their own, the two CPU tests
+//! held for 20 s each to show thermal throttling.
 //!
 //! Every test has a hard time budget and checks the cancel flag between short work
 //! slices, so a run is always bounded and stops promptly. The disk tests only touch one
@@ -20,10 +21,30 @@ pub enum Test {
     DiskWrite,
     DiskRead,
     DiskRandom,
+    /// [`Test::CpuSingle`] held for 20 s.
+    CpuSingleSustained,
+    /// [`Test::CpuMulti`] held for 20 s.
+    CpuMultiSustained,
 }
 
 impl Test {
-    pub const ALL: [Test; 7] = [Test::CpuSingle, Test::CpuMulti, Test::MemBandwidth, Test::MemLatency, Test::DiskWrite, Test::DiskRead, Test::DiskRandom];
+    /// Every test, in the order of the cards on the Benchmarks page.
+    pub const ALL: [Test; 9] = [
+        Test::CpuSingle,
+        Test::CpuMulti,
+        Test::MemBandwidth,
+        Test::MemLatency,
+        Test::DiskWrite,
+        Test::DiskRead,
+        Test::DiskRandom,
+        Test::CpuSingleSustained,
+        Test::CpuMultiSustained,
+    ];
+    /// What "Run all" runs: the quick tests, a few seconds each.
+    pub const QUICK: [Test; 7] = [Test::CpuSingle, Test::CpuMulti, Test::MemBandwidth, Test::MemLatency, Test::DiskWrite, Test::DiskRead, Test::DiskRandom];
+    /// The sustained CPU benchmark: each CPU test held for 20 s, long enough for the processor to
+    /// leave its short boost, reach its long-term power limit and heat up, so throttling shows.
+    pub const SUSTAINED: [Test; 2] = [Test::CpuSingleSustained, Test::CpuMultiSustained];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -34,7 +55,14 @@ impl Test {
             Test::DiskWrite => "disk-write",
             Test::DiskRead => "disk-read",
             Test::DiskRandom => "disk-random",
+            Test::CpuSingleSustained => "cpu-single-sustained",
+            Test::CpuMultiSustained => "cpu-multi-sustained",
         }
+    }
+
+    /// One of the [`Test::SUSTAINED`] tests.
+    pub fn sustained(self) -> bool {
+        matches!(self, Test::CpuSingleSustained | Test::CpuMultiSustained)
     }
 
     pub fn from_id(s: &str) -> Option<Test> {
@@ -50,6 +78,8 @@ impl Test {
             Test::DiskWrite => "Disk sequential write",
             Test::DiskRead => "Disk sequential read",
             Test::DiskRandom => "Disk random 4K read",
+            Test::CpuSingleSustained => "CPU single thread, 20 s",
+            Test::CpuMultiSustained => "CPU all threads, 20 s",
         }
     }
 
@@ -63,12 +93,14 @@ impl Test {
             Test::DiskWrite => "Disk write",
             Test::DiskRead => "Disk read",
             Test::DiskRandom => "Disk 4K random",
+            Test::CpuSingleSustained => "Sustained 1T",
+            Test::CpuMultiSustained => "Sustained all",
         }
     }
 
     pub fn unit(self) -> &'static str {
         match self {
-            Test::CpuSingle | Test::CpuMulti => "Mops/s",
+            Test::CpuSingle | Test::CpuMulti | Test::CpuSingleSustained | Test::CpuMultiSustained => "Mops/s",
             Test::MemBandwidth => "GB/s",
             Test::MemLatency => "ns",
             Test::DiskWrite | Test::DiskRead => "MB/s",
@@ -78,7 +110,7 @@ impl Test {
 
     pub fn group(self) -> &'static str {
         match self {
-            Test::CpuSingle | Test::CpuMulti => "cpu",
+            Test::CpuSingle | Test::CpuMulti | Test::CpuSingleSustained | Test::CpuMultiSustained => "cpu",
             Test::MemBandwidth | Test::MemLatency => "memory",
             _ => "disk",
         }
@@ -96,6 +128,7 @@ impl Test {
             Test::MemLatency => Duration::from_millis(1500),
             Test::DiskWrite | Test::DiskRead => Duration::from_secs(4),
             Test::DiskRandom => Duration::from_secs(3),
+            Test::CpuSingleSustained | Test::CpuMultiSustained => SUSTAINED_BUDGET,
         }
     }
 
@@ -108,8 +141,136 @@ impl Test {
             Test::DiskWrite => "Unbuffered 4 MiB writes to a temporary file",
             Test::DiskRead => "Unbuffered 4 MiB reads of that file",
             Test::DiskRandom => "Unbuffered 4 KiB reads at random offsets, queue depth 1",
+            Test::CpuSingleSustained => "The one-thread mix for 20 s: does its speed hold?",
+            Test::CpuMultiSustained => "The all-threads mix for 20 s: shows thermal throttling",
         }
     }
+}
+
+/// How long each sustained test runs.
+pub const SUSTAINED_BUDGET: Duration = Duration::from_secs(20);
+/// The starting speed of a sustained test is its mean over these seconds (the first half second
+/// is the threads spinning up), and its held speed the mean over the last [`END_SECS`].
+const START_WINDOW: std::ops::Range<f32> = 0.5..3.5;
+const END_SECS: f32 = 5.0;
+/// The sampler reports the interval before its reading: a reading this long after a window's
+/// bounds still describes it.
+const SAMPLER_LAG: f32 = 1.0;
+/// Below this share of its starting speed a sustained test counts as throttled.
+pub const THROTTLED_BELOW_PCT: f32 = 95.0;
+/// Points per second of a sustained test's stored throughput curve.
+const CURVE_PER_SEC: f32 = 2.0;
+
+/// What the sampler read while a sustained test ran: `at` seconds into the test.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Telemetry {
+    pub at: f32,
+    pub mhz: Option<f32>,
+    pub temp_c: Option<f32>,
+    pub package_w: Option<f32>,
+}
+
+/// How a sustained test held up: its speed over the first seconds and over the last, as a share,
+/// and the clock, package power and temperature the sampler read meanwhile.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sustain {
+    pub start: f32,
+    pub end: f32,
+    /// `end` as a percentage of `start`.
+    pub held_pct: f32,
+    /// Mean clock (MHz) over the first seconds and over the last.
+    pub clock_mhz: Option<(f32, f32)>,
+    /// Mean package power (W) over the first seconds and over the last.
+    pub package_w: Option<(f32, f32)>,
+    /// The hottest CPU reading of the run.
+    pub peak_c: Option<f32>,
+    /// Throughput over the run, [`CURVE_PER_SEC`] points per second.
+    pub curve: Vec<f32>,
+}
+
+impl Sustain {
+    pub fn throttled(&self) -> bool {
+        self.held_pct < THROTTLED_BELOW_PCT
+    }
+}
+
+fn mean(v: impl Iterator<Item = f32>) -> Option<f32> {
+    let (sum, n) = v.fold((0.0, 0usize), |(s, n), x| (s + x, n + 1));
+    (n > 0).then(|| sum / n as f32)
+}
+
+/// The [`Sustain`] of a run: `samples` are (seconds into the test, throughput), `tel` what the
+/// sampler read. `None` for a run too short to have both windows (cancelled early).
+pub fn sustain(samples: &[(f32, f32)], tel: &[Telemetry]) -> Option<Sustain> {
+    let total = samples.last()?.0;
+    if total < START_WINDOW.end + END_SECS {
+        return None;
+    }
+    let end_from = total - END_SECS;
+    let start = mean(samples.iter().filter(|s| START_WINDOW.contains(&s.0)).map(|s| s.1))?;
+    let end = mean(samples.iter().filter(|s| s.0 >= end_from).map(|s| s.1))?;
+    if start <= 0.0 || !start.is_finite() || !end.is_finite() {
+        return None;
+    }
+    // A reading describes the interval before it, so each window is read a little later.
+    let tel_start = (START_WINDOW.start + SAMPLER_LAG)..(START_WINDOW.end + SAMPLER_LAG);
+    let pair = |f: fn(&Telemetry) -> Option<f32>| -> Option<(f32, f32)> {
+        let a = mean(tel.iter().filter(|t| tel_start.contains(&t.at)).filter_map(f))?;
+        let b = mean(tel.iter().filter(|t| t.at >= end_from + SAMPLER_LAG).filter_map(f))?;
+        Some((a, b))
+    };
+    let peak_c = tel.iter().filter_map(|t| t.temp_c).fold(None, |m: Option<f32>, c| Some(m.map_or(c, |m| m.max(c))));
+    Some(Sustain {
+        start,
+        end,
+        held_pct: end / start * 100.0,
+        clock_mhz: pair(|t| t.mhz),
+        package_w: pair(|t| t.package_w),
+        peak_c,
+        curve: curve(samples, CURVE_PER_SEC),
+    })
+}
+
+/// `samples` (seconds, value) as the mean of each 1/`per_sec` s; spans without a sample are left
+/// out.
+pub fn curve(samples: &[(f32, f32)], per_sec: f32) -> Vec<f32> {
+    let mut out = Vec::new();
+    let mut bucket: Option<(i64, f32, usize)> = None;
+    for &(t, v) in samples {
+        let k = (t * per_sec).floor() as i64;
+        match &mut bucket {
+            Some((bk, sum, n)) if *bk == k => {
+                *sum += v;
+                *n += 1;
+            }
+            _ => {
+                if let Some((_, sum, n)) = bucket {
+                    out.push(sum / n as f32);
+                }
+                bucket = Some((k, v, 1));
+            }
+        }
+    }
+    if let Some((_, sum, n)) = bucket {
+        out.push(sum / n as f32);
+    }
+    out
+}
+
+/// "812 → 640 Mops/s (kept 79%) · 4.70 → 3.10 GHz · package 45 → 32 W · peak 92 °C"; `temp`
+/// formats a temperature in the unit the user chose.
+pub fn sustain_text(s: &Sustain, temp: impl Fn(f32) -> String) -> String {
+    let mut parts = vec![format!("{:.0} \u{2192} {:.0} Mops/s (kept {:.0}%)", s.start, s.end, s.held_pct)];
+    if let Some((a, b)) = s.clock_mhz {
+        parts.push(format!("{:.2} \u{2192} {:.2} GHz", a / 1000.0, b / 1000.0));
+    }
+    if let Some((a, b)) = s.package_w {
+        parts.push(format!("package {a:.0} \u{2192} {b:.0} W"));
+    }
+    if let Some(c) = s.peak_c {
+        parts.push(format!("peak {}", temp(c)));
+    }
+    parts.join(" \u{b7} ")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -121,6 +282,8 @@ pub struct BenchResult {
     pub detail: String,
     /// A disk result measured through the OS page cache (direct I/O refused).
     pub buffered: bool,
+    /// How a sustained test held up (`None` for the others).
+    pub sustain: Option<Sustain>,
 }
 
 /// Live state of a run, shared with the UI.
@@ -128,6 +291,8 @@ pub struct BenchResult {
 pub struct Progress {
     pub running: Option<Test>,
     pub queue: Vec<Test>,
+    /// Tests in the run.
+    pub total: usize,
     /// 0..1 progress of the current test.
     pub fraction: f32,
     /// Throughput samples of the current test (unit of the test), about every 100 ms.
@@ -140,6 +305,9 @@ pub struct Progress {
 struct Shared {
     progress: Progress,
     results: Vec<BenchResult>,
+    /// When the current test started, and what the sampler read during it (sustained tests only).
+    started: Option<Instant>,
+    telemetry: Vec<Telemetry>,
 }
 
 #[derive(Default)]
@@ -183,7 +351,7 @@ impl Bench {
         self.cancel.store(false, Ordering::Relaxed);
         self.running.store(true, Ordering::Relaxed);
         if let Ok(mut g) = self.shared.lock() {
-            g.progress = Progress { queue: tests.clone(), message: "Starting".into(), ..Default::default() };
+            g.progress = Progress { queue: tests.clone(), total: tests.len(), message: "Starting".into(), ..Default::default() };
         }
         let shared = self.shared.clone();
         let cancel = self.cancel.clone();
@@ -199,6 +367,22 @@ impl Bench {
 
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// A sample of the sampler: kept while a sustained test runs, for the clock, package power
+    /// and temperature its result reports.
+    pub fn observe(&self, mhz: Option<f32>, temp_c: Option<f32>, package_w: Option<f32>) {
+        if !self.is_running() {
+            return;
+        }
+        if let Ok(mut g) = self.shared.lock() {
+            if let (Some(t), Some(started)) = (g.progress.running, g.started) {
+                if t.sustained() {
+                    let at = started.elapsed().as_secs_f32();
+                    g.telemetry.push(Telemetry { at, mhz, temp_c, package_w });
+                }
+            }
+        }
     }
 
     /// Moves finished results into `history` and saves them. Returns true if any arrived.
@@ -249,13 +433,16 @@ fn run_all(tests: &[Test], disk_dir: &Path, shared: &Mutex<Shared>, cancel: &Ato
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        set_progress(shared, |p| {
+        if let Ok(mut g) = shared.lock() {
+            let p = &mut g.progress;
             p.running = Some(*t);
             p.queue = tests[i + 1..].to_vec();
             p.fraction = 0.0;
             p.live.clear();
             p.message = t.description().into();
-        });
+            g.started = Some(Instant::now());
+            g.telemetry.clear();
+        }
         let live = |frac: f32, sample: Option<f32>| {
             set_progress(shared, |p| {
                 p.fraction = frac.clamp(0.0, 1.0);
@@ -265,11 +452,17 @@ fn run_all(tests: &[Test], disk_dir: &Path, shared: &Mutex<Shared>, cancel: &Ato
             });
         };
         let mut buffered = false;
+        let mut sustained: Option<Sustain> = None;
+        let all_threads = || std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         let outcome: Result<(f64, String), String> = match t {
-            Test::CpuSingle => Ok(cpu_test(1, t.budget(), cancel, &live)),
-            Test::CpuMulti => {
-                let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-                Ok(cpu_test(n, t.budget(), cancel, &live))
+            Test::CpuSingle => Ok(cpu_test(1, t.budget(), cancel, &live).0),
+            Test::CpuMulti => Ok(cpu_test(all_threads(), t.budget(), cancel, &live).0),
+            Test::CpuSingleSustained | Test::CpuMultiSustained => {
+                let threads = if *t == Test::CpuSingleSustained { 1 } else { all_threads() };
+                let (result, samples) = cpu_test(threads, t.budget(), cancel, &live);
+                let tel = shared.lock().map(|g| g.telemetry.clone()).unwrap_or_default();
+                sustained = sustain(&samples, &tel);
+                Ok(result)
             }
             Test::MemBandwidth => Ok(mem_bandwidth(t.budget(), cancel, &live)),
             Test::MemLatency => Ok(mem_latency(t.budget(), cancel, &live)),
@@ -297,7 +490,7 @@ fn run_all(tests: &[Test], disk_dir: &Path, shared: &Mutex<Shared>, cancel: &Ato
         match outcome {
             Ok((value, detail)) if !cancelled && value.is_finite() && value > 0.0 => {
                 if let Ok(mut g) = shared.lock() {
-                    g.results.push(BenchResult { test: *t, value, when: super::display_stamp(), detail, buffered });
+                    g.results.push(BenchResult { test: *t, value, when: super::display_stamp(), detail, buffered, sustain: sustained });
                 }
             }
             Ok(_) => {}
@@ -340,9 +533,12 @@ pub fn cpu_kernel(seed: u64, n: u32) -> u64 {
 
 const CPU_SLICE: u32 = 200_000;
 
-fn cpu_test(threads: usize, budget: Duration, cancel: &AtomicBool, live: &dyn Fn(f32, Option<f32>)) -> (f64, String) {
+/// The CPU workload on `threads` threads for `budget`: (Mops/s, detail), and the throughput
+/// samples (seconds into the test, Mops/s) about every 100 ms.
+fn cpu_test(threads: usize, budget: Duration, cancel: &AtomicBool, live: &dyn Fn(f32, Option<f32>)) -> ((f64, String), Vec<(f32, f32)>) {
     let stop = AtomicBool::new(false);
     let counts: Vec<std::sync::atomic::AtomicU64> = (0..threads).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+    let mut samples = Vec::new();
     let start = Instant::now();
     std::thread::scope(|s| {
         for (i, c) in counts.iter().enumerate() {
@@ -362,13 +558,14 @@ fn cpu_test(threads: usize, budget: Duration, cancel: &AtomicBool, live: &dyn Fn
             let dt = last.0.elapsed().as_secs_f64().max(1e-6);
             let rate = (total - last.1) as f64 / dt / 1e6;
             last = (Instant::now(), total);
+            samples.push((start.elapsed().as_secs_f32(), rate as f32));
             live(start.elapsed().as_secs_f32() / budget.as_secs_f32(), Some(rate as f32));
         }
         stop.store(true, Ordering::Relaxed);
     });
     let secs = start.elapsed().as_secs_f64();
     let total: u64 = counts.iter().map(|c| c.load(Ordering::Relaxed)).sum();
-    (total as f64 / secs / 1e6, format!("{threads} thread(s), {:.1} s", secs))
+    ((total as f64 / secs / 1e6, format!("{threads} thread(s), {:.1} s", secs)), samples)
 }
 
 // ---------------------------------------------------------------------------
@@ -713,9 +910,34 @@ fn load_results(path: &Path) -> Vec<BenchResult> {
                 when: v.get("when").and_then(|w| w.as_str()).unwrap_or_default().to_string(),
                 detail: v.get("detail").and_then(|w| w.as_str()).unwrap_or_default().to_string(),
                 buffered: v.get("buffered").and_then(|b| b.as_bool()).unwrap_or(false),
+                sustain: v.get("sustain").and_then(sustain_from_json),
             })
         })
         .collect()
+}
+
+fn sustain_json(s: &Sustain) -> serde_json::Value {
+    let mut v = serde_json::json!({ "start": s.start, "end": s.end, "held": s.held_pct, "curve": s.curve });
+    if let Some((a, b)) = s.clock_mhz {
+        v["clockMhz"] = serde_json::json!([a, b]);
+    }
+    if let Some((a, b)) = s.package_w {
+        v["packageW"] = serde_json::json!([a, b]);
+    }
+    if let Some(c) = s.peak_c {
+        v["peakC"] = c.into();
+    }
+    v
+}
+
+fn sustain_from_json(v: &serde_json::Value) -> Option<Sustain> {
+    let num = |k: &str| v.get(k).and_then(|x| x.as_f64()).map(|x| x as f32);
+    let pair = |k: &str| match v.get(k)?.as_array()?.as_slice() {
+        [a, b] => Some((a.as_f64()? as f32, b.as_f64()? as f32)),
+        _ => None,
+    };
+    let curve = v.get("curve").and_then(|c| c.as_array()).map(|c| c.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect()).unwrap_or_default();
+    Some(Sustain { start: num("start")?, end: num("end")?, held_pct: num("held")?, clock_mhz: pair("clockMhz"), package_w: pair("packageW"), peak_c: num("peakC"), curve })
 }
 
 fn save_results(path: &Path, results: &[BenchResult]) -> std::io::Result<()> {
@@ -729,6 +951,9 @@ fn save_results(path: &Path, results: &[BenchResult]) -> std::io::Result<()> {
             // Only written when set, so files stay as they were where the cache is always bypassed.
             if r.buffered {
                 v["buffered"] = true.into();
+            }
+            if let Some(s) = &r.sustain {
+                v["sustain"] = sustain_json(s);
             }
             v
         })
@@ -811,14 +1036,62 @@ mod tests {
     #[test]
     fn results_roundtrip() {
         let p = std::env::temp_dir().join(format!("tmop-bench-results-{}.json", std::process::id()));
+        let held = Sustain { start: 800.0, end: 640.0, held_pct: 80.0, clock_mhz: Some((4700.0, 3100.0)), package_w: None, peak_c: Some(92.5), curve: vec![790.0, 805.5, 640.25] };
         let r = vec![
-            BenchResult { test: Test::DiskRead, value: 123.5, when: "2026-01-01 00:00:00".into(), detail: "x".into(), buffered: false },
-            BenchResult { test: Test::DiskWrite, value: 99.0, when: "2026-01-01 00:00:01".into(), detail: "y".into(), buffered: true },
+            BenchResult { test: Test::DiskRead, value: 123.5, when: "2026-01-01 00:00:00".into(), detail: "x".into(), buffered: false, sustain: None },
+            BenchResult { test: Test::DiskWrite, value: 99.0, when: "2026-01-01 00:00:01".into(), detail: "y".into(), buffered: true, sustain: None },
+            BenchResult { test: Test::CpuMultiSustained, value: 700.0, when: "2026-01-01 00:00:02".into(), detail: "z".into(), buffered: false, sustain: Some(held) },
         ];
         save_results(&p, &r).unwrap();
         assert_eq!(load_results(&p), r);
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(text.matches("buffered").count(), 1, "only set flags are written: {text}");
+        assert!(!text.contains("packageW"), "a reading the run lacked is not written: {text}");
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// The quick tests are what "Run all" runs; the sustained ones are a benchmark of their own,
+    /// and every test is found by its id.
+    #[test]
+    fn sustained_tests_are_their_own_run() {
+        assert!(Test::QUICK.iter().all(|t| !t.sustained() && Test::ALL.contains(t)));
+        assert!(Test::SUSTAINED.iter().all(|t| t.sustained() && t.budget() == Duration::from_secs(20) && t.unit() == "Mops/s"));
+        assert_eq!(Test::ALL.len(), Test::QUICK.len() + Test::SUSTAINED.len());
+        assert!(Test::ALL.iter().all(|t| Test::from_id(t.id()) == Some(*t)));
+    }
+
+    /// A run that slows from 800 to 600 Mops/s after its first seconds kept 75% of its speed; the
+    /// sampler's readings are averaged over the same windows, read a second later.
+    #[test]
+    fn sustain_compares_the_first_seconds_with_the_last() {
+        // 100 ms samples over 20 s: 800 for the first 8 s, then 600.
+        let samples: Vec<(f32, f32)> = (1..=200).map(|i| (i as f32 * 0.1, if i <= 80 { 800.0 } else { 600.0 })).collect();
+        let tel: Vec<Telemetry> = (1..=20)
+            .map(|s| Telemetry { at: s as f32, mhz: Some(if s <= 8 { 4800.0 } else { 3200.0 }), temp_c: Some(60.0 + s as f32), package_w: (s % 2 == 0).then_some(40.0) })
+            .collect();
+        let s = sustain(&samples, &tel).expect("a full run");
+        assert_eq!((s.start, s.end), (800.0, 600.0));
+        assert!((s.held_pct - 75.0).abs() < 1e-3 && s.throttled());
+        assert_eq!(s.clock_mhz, Some((4800.0, 3200.0)));
+        assert_eq!(s.package_w, Some((40.0, 40.0)), "means of the readings there are");
+        assert_eq!(s.peak_c, Some(80.0));
+        // Two points a second (the last sample, at 20.0 s, may open a 41st).
+        assert!((40..=41).contains(&s.curve.len()), "{}", s.curve.len());
+        assert_eq!((s.curve[0], s.curve[s.curve.len() - 1]), (800.0, 600.0));
+        assert_eq!(sustain_text(&s, |c| format!("{c:.0} \u{b0}C")), "800 \u{2192} 600 Mops/s (kept 75%) \u{b7} 4.80 \u{2192} 3.20 GHz \u{b7} package 40 \u{2192} 40 W \u{b7} peak 80 \u{b0}C");
+        // Steady, and without the sampler: only the speeds.
+        let flat: Vec<(f32, f32)> = (1..=200).map(|i| (i as f32 * 0.1, 500.0)).collect();
+        let s = sustain(&flat, &[]).expect("a full run");
+        assert!(!s.throttled() && s.clock_mhz.is_none() && s.peak_c.is_none());
+        assert_eq!(sustain_text(&s, |c| c.to_string()), "500 \u{2192} 500 Mops/s (kept 100%)");
+        // Cancelled after 5 s: no verdict.
+        assert_eq!(sustain(&flat[..50], &[]), None);
+        assert_eq!(sustain(&[], &[]), None);
+    }
+
+    #[test]
+    fn curve_means_each_half_second() {
+        assert_eq!(curve(&[(0.1, 2.0), (0.3, 4.0), (0.6, 10.0), (1.7, 1.0)], 2.0), [3.0, 10.0, 1.0]);
+        assert!(curve(&[], 2.0).is_empty());
     }
 }

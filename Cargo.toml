@@ -98,6 +98,8 @@ features = [
     "Win32_UI_LegacyWindowsEnvironmentFeatures",
     # D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERPERFDATA): the GPU temperature drivers report to Windows.
     "Wdk_Graphics_Direct3D",
+    # DXCore adapter properties (integrated or discrete GPU); dxcore.dll is loaded at run time.
+    "Win32_Graphics_DXCore",
 ]
 
 # localtime_r, gethostname and geteuid for src/platform.

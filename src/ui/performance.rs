@@ -3,7 +3,7 @@
 //! using the most.
 
 use super::disk_drives::{self, disk_menu, drive_subtitle};
-use super::gpu_activity::{adapter_title, gpu_menu, GpuMenu};
+use super::gpu_activity::{adapter_short_title, adapter_title, gpu_menu, GpuMenu};
 use super::health::{app_groups, cpu_text, AppGroup};
 use super::table::TableState;
 use super::hardware::{self, Exploded};
@@ -12,7 +12,8 @@ use super::theme::{self, lighten, mix, with_alpha, Palette};
 use super::widgets::{self, draw_graph, Button, ButtonSize, Graph, GraphLine, Icon};
 use super::{App, Device, FrameData};
 use crate::docker::model::{Container, EngineStatus};
-use crate::metrics::{Clock, DiskDrive, History, SampleStamps, GpuAdapter, GpuTempKind, Series, SOURCES};
+use crate::metrics::power::{axis_ceiling, energy_text, short_num, watts_text};
+use crate::metrics::{Clock, DiskDrive, History, SampleStamps, GpuAdapter, GpuKind, GpuTempKind, Series, SOURCES};
 use crate::process::{format_bytes, format_rate};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Shape, Stroke};
 use super::widgets::ScrollArea029 as _;
@@ -67,16 +68,32 @@ pub struct PerfState {
     pub gpu_table: Option<TableState>,
     /// The highest temperature seen since TMOP started (°C) and when (`HH:MM`, local time).
     pub thermal_peak: Option<(f32, String)>,
+    /// A power reading was seen since TMOP started: the Power device is listed from then on, so
+    /// the card does not come and go with the charger or a meter that skips a read.
+    pub power_seen: bool,
+    /// The highest headline power since TMOP started (W) and when (`HH:MM`).
+    pub power_peak: Option<(f32, String)>,
+}
+
+/// `v` when it is a new peak above `peak`, stamped with the local time.
+fn new_peak(peak: &mut Option<(f32, String)>, v: Option<f32>) {
+    let Some(v) = v.filter(|v| v.is_finite()) else { return };
+    if peak.as_ref().is_none_or(|(p, _)| v > *p) {
+        let (_, _, _, h, m, _) = crate::platform::local_time();
+        *peak = Some((v, format!("{h:02}:{m:02}")));
+    }
 }
 
 impl PerfState {
     /// Records `now_c` (the hottest sensor of a sample) when it is a new peak.
     pub fn note_temperature(&mut self, now_c: Option<f32>) {
-        let Some(t) = now_c.filter(|t| t.is_finite()) else { return };
-        if self.thermal_peak.as_ref().is_none_or(|(peak, _)| t > *peak) {
-            let (_, _, _, h, m, _) = crate::platform::local_time();
-            self.thermal_peak = Some((t, format!("{h:02}:{m:02}")));
-        }
+        new_peak(&mut self.thermal_peak, now_c);
+    }
+
+    /// Notes a sample's power: whether there is any, and the headline's peak.
+    pub fn note_power(&mut self, p: &crate::metrics::PowerSample) {
+        self.power_seen |= p.any();
+        new_peak(&mut self.power_peak, p.headline_w());
     }
 }
 
@@ -189,6 +206,7 @@ impl App {
         match d {
             Device::Docker => self.docker_listed(),
             Device::Thermal => self.caps.thermal,
+            Device::Power => self.perf.power_seen,
             _ => true,
         }
     }
@@ -198,6 +216,8 @@ impl App {
         let gone = match self.device {
             Device::Docker => !self.docker_visible() || self.docker.last_status == EngineStatus::Unreachable,
             Device::Thermal => !self.caps.thermal,
+            // A meter needs two readings: give it a few samples before leaving (`--device=power`).
+            Device::Power => !self.perf.power_seen && fd.snap.seq >= 4,
             _ => false,
         };
         if gone {
@@ -346,6 +366,12 @@ impl App {
                 lines: vec![(&fd.hist.thermal, c, (0.0, THERMAL_MAX_C))],
                 dashed_second: false,
             },
+            Device::Power => {
+                // The package where the meter reports it, else the machine on battery.
+                let series = if has_reading(&fd.hist.power) { &fd.hist.power } else { &fd.hist.power_system };
+                let value = s.power.headline_w().map(watts_text).unwrap_or_else(|| "\u{2014}".to_string());
+                DevView { value, lines: vec![(series, c, (0.0, axis_ceiling(series.max())))], dashed_second: false }
+            }
             Device::Docker => DevView { value: format!("{} running", self.docker.ui.snap.totals.running), lines: vec![(&self.perf_docker.totals_cpu, c, (0.0, 100.0))], dashed_second: false },
         }
     }
@@ -401,9 +427,14 @@ impl App {
             let selected = if d == Device::Disk { selected_disk } else { selected_gpu };
             let r = Rect::from_min_size(pos2(list.left(), y), vec2(list.width(), card_h));
             let resp = ui.interact(r, ui.scope_id().with(("dev", d.key(), one)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            // A GPU card is titled by its kind where known ("GPU 1 · Integrated"): the name on hover.
+            let resp = match adapter {
+                Some(a) if a.kind != GpuKind::Unknown => resp.on_hover_text(&a.name),
+                _ => resp,
+            };
             if d == Device::Gpu {
                 kit::context_menu(&resp, |ui| {
-                    if let Some(m) = gpu_menu(ui, fd, self.perf.gpu_activity) {
+                    if let Some(m) = gpu_menu(ui, self.perf.gpu_activity) {
                         *act = Some(Act::GpuMenu(m));
                     }
                 });
@@ -433,7 +464,7 @@ impl App {
             let gpu_title;
             let title: &str = match (gpu.zip(adapter), drive) {
                 (Some((i, a)), _) => {
-                    gpu_title = adapter_title(i, a);
+                    gpu_title = adapter_short_title(i, a);
                     &gpu_title
                 }
                 (_, Some(v)) => &v.title,
@@ -542,6 +573,19 @@ impl App {
                 let items: Vec<(&str, Color32)> = parts.iter().map(|(t, c)| (t.as_str(), *c)).collect();
                 widgets::legend(&p, pos2(ix, bar.bottom() + 16.0), &items, theme::ui(12.0));
                 cy = bar.bottom() + 34.0;
+                // Paging: hard faults (reads from disk) and the pages they brought in, where the
+                // system counts them.
+                let (faults, pages_in) = (&fd.hist.hard_faults, &fd.hist.pages_in);
+                if has_reading(faults) || has_reading(pages_in) {
+                    cy += 10.0;
+                    let top = widgets::eased(ui.ctx(), "perf-mem-paging", axis_ceiling(faults.max().max(pages_in.max())));
+                    let lines = [PlotLine::new(faults, c, (0.0, top)), PlotLine::new(pages_in, c, (0.0, top)).dashed(c)];
+                    let readout = |age: usize| format!("{} \u{b7} {} \u{b7} {}", pc.ago(age), per_sec_or_none(at(faults, age), "faults"), per_sec_or_none(at(pages_in, age), "pages"));
+                    let (ph, hover) = plot(ui, &pc, "memory-paging", ix, cy, iw, 110.0, 52.0, &count_labels(top), &lines, &readout);
+                    cy += ph + 10.0;
+                    legend_row(&p, &pal, ix + 52.0, cy + 12.0, &[("Hard faults", c, false), ("Pages read from disk", c, true)], hover.as_deref(), ix + iw);
+                    cy += 30.0;
+                }
                 let mut facts = vec![("In use".to_string(), format_bytes(used as f64)), ("Available".to_string(), format_bytes(s.memory.available as f64))];
                 if let (Some(u), Some(l)) = (s.memory.commit_used, s.memory.commit_limit) {
                     facts.push(("Committed".to_string(), format!("{} / {}", format_bytes(u as f64), format_bytes(l as f64))));
@@ -557,6 +601,12 @@ impl App {
                 if let Some(used) = s.memory.swap_used {
                     facts.push((format!("{swap} in use"), format_bytes(used as f64)));
                 }
+                if let Some(v) = s.memory.hard_faults_ps {
+                    facts.push(("Hard faults".to_string(), format!("{}/s", count_text(v))));
+                }
+                if let Some(v) = s.memory.pages_in_ps {
+                    facts.push(("Pages read from disk".to_string(), format!("{}/s", count_text(v))));
+                }
                 cy += dl(&p, &pal, ix, cy, iw, &facts);
             }
             Device::Gpu => {
@@ -564,11 +614,11 @@ impl App {
                 // Under the card's content, so the plot keeps its hover readout: right-click only.
                 let section = Rect::from_min_size(pos2(x, y), vec2(w, 300.0));
                 kit::context_menu(&ui.interact(section, ui.scope_id().with("gpu-section"), Sense::click()), |ui| {
-                    if let Some(m) = gpu_menu(ui, fd, self.perf.gpu_activity) {
+                    if let Some(m) = gpu_menu(ui, self.perf.gpu_activity) {
                         *act = Some(Act::GpuMenu(m));
                     }
                 });
-                // The grouped figures, or those of the GPU shown on its own.
+                // The GPU of this tab; with a single GPU, the system's figures, which are its own.
                 let one = self.selected_adapter(fd);
                 let title = one.map_or_else(|| "GPU".to_string(), |(i, a)| adapter_title(i, a));
                 let series = one.and_then(|(_, a)| fd.hist.gpu_adapter(&a.id)).unwrap_or(&fd.hist.gpu);
@@ -582,7 +632,11 @@ impl App {
                     None => (s.gpu.dedicated_total, (s.gpu.shared_used, s.gpu.shared_total)),
                 };
                 let value = if s.gpu.available { (format!("{shown_util:.0}"), "%".into()) } else { ("\u{2014}".to_string(), String::new()) };
-                let sub = if one.is_some() { "Busiest engine of this GPU" } else { SOURCES.gpu };
+                let sub = match one.map(|(_, a)| a.kind.label()) {
+                    Some(Some(kind)) => format!("{kind} GPU \u{b7} busiest engine of this GPU"),
+                    Some(None) => "Busiest engine of this GPU".to_string(),
+                    None => SOURCES.gpu.to_string(),
+                };
                 // The GPUs this card speaks for: the one shown on its own, or all of them.
                 let shown: Vec<&GpuAdapter> = match one {
                     Some((_, a)) => vec![a],
@@ -594,7 +648,7 @@ impl App {
                     (Some(t), None) => Some(self.temp(t)),
                     _ => None,
                 };
-                let hd = Head { title: &title, sub: sub.into(), value, side: gpu_temp.clone().unwrap_or_default() };
+                let hd = Head { title: &title, sub, value, side: gpu_temp.clone().unwrap_or_default() };
                 cy += head(&p, &pal, ix, cy, iw, &hd) + 10.0;
                 let lines = [PlotLine::new(series, c, (0.0, 100.0))];
                 let readout = |age: usize| format!("{} \u{b7} {:.0}%", pc.ago(age), at(series, age));
@@ -641,14 +695,18 @@ impl App {
                     facts.push((if one.is_some() { "Engines" } else { "Engines reported" }.to_string(), engines.len().to_string()));
                 }
                 // Each temperature a source reports, named by what it measures and where it came
-                // from; with several GPUs grouped, by GPU too. None reported: no row.
-                facts.extend(gpu_temp_facts(&shown, one.is_none() && shown.len() > 1, |t| self.temp(t)));
+                // from. None reported: no row.
+                facts.extend(gpu_temp_facts(&shown, |t| self.temp(t)));
                 cy += dl(&p, &pal, ix, cy + 4.0, iw, &facts) + 4.0;
                 if let Some((_, a)) = one {
-                    let sensors = vec![
-                        ("Power".to_string(), dash_or(a.power_w.map(|w| format!("{w:.0} W")))),
-                        ("Clock".to_string(), dash_or(a.clock_mhz.map(|m| format!("{m} MHz")))),
-                    ];
+                    let mut sensors = Vec::new();
+                    if let Some(kind) = a.kind.label() {
+                        sensors.push(("Type".to_string(), kind.to_string()));
+                    }
+                    // An integrated GPU's power is the processor's graphics rail.
+                    let power_what = if a.kind == GpuKind::Integrated { "Power (graphics rail)" } else { "Power" };
+                    sensors.push((power_what.to_string(), dash_or(a.power_w.map(watts_text))));
+                    sensors.push(("Clock".to_string(), dash_or(a.clock_mhz.map(|m| format!("{m} MHz")))));
                     cy += dl(&p, &pal, ix, cy + 12.0, iw, &sensors) + 12.0;
                 }
             }
@@ -782,6 +840,59 @@ impl App {
                     facts.extend(s.thermal.zones.iter().map(|(z, c)| (z.clone(), self.temp(*c))));
                     cy += dl(&p, &pal, ix, cy, iw, &facts);
                 }
+            }
+            Device::Power => {
+                let c = fd.metric("power");
+                let (pw, h) = (&s.power, fd.hist);
+                let value = match pw.headline_w() {
+                    Some(w) => split_unit(&watts_text(w)),
+                    None => ("\u{2014}".to_string(), String::new()),
+                };
+                let side = if pw.package_w.is_some() { "CPU package" } else if pw.system_w.is_some() { "whole system" } else { "" };
+                let sub = if pw.sources.is_empty() { "No power reading right now".to_string() } else { pw.sources.clone() };
+                let hd = Head { title: "Power", sub, value, side: side.to_string() };
+                cy += head(&p, &pal, ix, cy, iw, &hd) + 10.0;
+                // A line for each rail that has had a reading.
+                let rails = power_rails(h, pw, c, fd.metric("cpu"), fd.metric("gpu"), fd.metric("memory"), pal.text_dim);
+                let top = widgets::eased(ui.ctx(), "perf-power", axis_ceiling(rails.iter().map(|r| r.series.max()).fold(0.0, f32::max)));
+                let lines: Vec<PlotLine<'_>> = rails
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let l = PlotLine::new(r.series, r.color, (0.0, top));
+                        let l = if r.dashed { l.dashed(r.color) } else { l };
+                        // One filled area: several would muddy each other.
+                        PlotLine { fill: if i == 0 { l.fill } else { 0.0 }, ..l }
+                    })
+                    .collect();
+                let readout = |age: usize| {
+                    let mut t = pc.ago(age);
+                    for r in rails.iter().take(3) {
+                        let v = at(r.series, age);
+                        t.push_str(&format!(" \u{b7} {} {}", r.short, if v.is_nan() { "\u{2014}".to_string() } else { watts_text(v) }));
+                    }
+                    t
+                };
+                let (ph, hover) = plot(ui, &pc, "power", ix, cy, gw, 200.0, 44.0, &watt_labels(top), &lines, &readout);
+                if figure {
+                    let w = |v: Option<f32>| dash_or(v.map(watts_text));
+                    let last = match (pw.system_w, pw.battery_w) {
+                        (Some(v), _) => ("System", watts_text(v)),
+                        (None, Some(b)) => ("Battery", battery_text(b)),
+                        (None, None) => ("Memory", w(pw.dram_w)),
+                    };
+                    let labels = [("Package", w(pw.package_w)), ("Cores", w(pw.cores_w)), ("Graphics", w(pw.graphics_w)), last];
+                    figure_at(&p, &pal, Exploded::Cpu, ix + gw, cy, 200.0, &labels);
+                }
+                cy += ph + 10.0;
+                let legend: Vec<(&str, Color32, bool)> = rails.iter().map(|r| (r.label, r.color, r.dashed)).collect();
+                legend_row(&p, &pal, ix + 44.0, cy + 12.0, &legend, hover.as_deref(), ix + gw);
+                cy += 30.0;
+                if rails.is_empty() {
+                    let hint = "No power reading yet. Windows publishes the processor's energy counters (Energy Meter) on most Intel and many AMD machines; on battery, the discharge rate stands for the whole machine.";
+                    cy += widgets::text_wrapped(&p, pos2(ix, cy), hint, theme::ui(12.0), theme::status(&pal).warn, iw, 3).height() + 8.0;
+                }
+                cy += dl(&p, &pal, ix, cy, iw, &power_facts(pw, h, self.perf.power_peak.as_ref()));
             }
             Device::Docker => {
                 let t = self.docker.ui.snap.totals;
@@ -1066,6 +1177,8 @@ impl App {
         let items: Vec<(String, String, bool, Option<Color32>)> = clocks
             .into_iter()
             .filter(|_| self.caps.clocks)
+            // From the processor's energy meter, where it has one.
+            .chain(s.power.package_w.map(|w| ("Package power", watts_text(w))))
             .chain([
             ("Kernel time", format!("{:.1}%", s.cpu.kernel_pct)),
             (crate::pro::power::scheme_words().0, plan),
@@ -1446,8 +1559,8 @@ fn gpu_memory(used: Option<u64>, total: Option<u64>) -> Option<String> {
 }
 
 /// One row per temperature the GPUs report: "Temperature" / "Hot spot" / "Memory junction" ...
-/// with "52°C · WDDM"; with `named`, the GPU's name in front. Nothing for a GPU that reports none.
-fn gpu_temp_facts(adapters: &[&GpuAdapter], named: bool, fmt: impl Fn(f32) -> String) -> Vec<(String, String)> {
+/// with "52°C · WDDM". Nothing for a GPU that reports none.
+fn gpu_temp_facts(adapters: &[&GpuAdapter], fmt: impl Fn(f32) -> String) -> Vec<(String, String)> {
     let mut rows = Vec::new();
     for a in adapters {
         for t in &a.temps {
@@ -1457,8 +1570,7 @@ fn gpu_temp_facts(adapters: &[&GpuAdapter], named: bool, fmt: impl Fn(f32) -> St
                 GpuTempKind::Memory => "Memory temperature",
                 GpuTempKind::MemoryJunction => "Memory junction",
             };
-            let label = if named { format!("{} \u{b7} {what}", a.name) } else { what.to_string() };
-            rows.push((label, format!("{} \u{b7} {}", fmt(t.c), t.source)));
+            rows.push((what.to_string(), format!("{} \u{b7} {}", fmt(t.c), t.source)));
         }
     }
     rows
@@ -1541,6 +1653,125 @@ fn rate_pair(rx: f64, tx: f64) -> String {
     }
     let scale = 1024f64.powi(i as i32);
     format!("\u{2193}{:.1} \u{2191}{:.1} {}/s", rx / scale, tx / scale, U[i])
+}
+
+/// Whether a series has had a reading: not every sample a gap (NaN).
+fn has_reading(s: &Series) -> bool {
+    s.values.iter().any(|v| !v.is_nan())
+}
+
+/// The mean of a series' readings, gaps left out; None without any.
+fn average(s: &Series) -> Option<f32> {
+    let (sum, n) = s.values.iter().filter(|v| !v.is_nan()).fold((0.0_f32, 0_usize), |(sum, n), v| (sum + v, n + 1));
+    (n > 0).then(|| sum / n as f32)
+}
+
+/// Y labels of a watt axis from `top` down to zero: "40 W", "30", "20", "10", "0".
+fn watt_labels(top: f32) -> [String; 5] {
+    std::array::from_fn(|i| {
+        let n = short_num(top * (4 - i) as f32 / 4.0);
+        if i == 0 {
+            format!("{n} W")
+        } else {
+            n
+        }
+    })
+}
+
+/// A per-second count: "7.5", "1388", "12.4K", "3.1M".
+fn count_text(v: f32) -> String {
+    if v >= 999_950.0 {
+        format!("{}M", short_num(v / 1e6))
+    } else if v >= 9_999.5 {
+        format!("{}K", short_num(v / 1e3))
+    } else if v < 100.0 {
+        short_num(v)
+    } else {
+        format!("{v:.0}")
+    }
+}
+
+/// Y labels of a per-second count axis from `top` down to zero: "2K/s", "1.5K", ... "0".
+fn count_labels(top: f32) -> [String; 5] {
+    std::array::from_fn(|i| {
+        let n = count_text(top * (4 - i) as f32 / 4.0);
+        if i == 0 {
+            format!("{n}/s")
+        } else {
+            n
+        }
+    })
+}
+
+/// "1388 faults/s" for the hover readout; a sample without a reading says so.
+fn per_sec_or_none(v: f32, what: &str) -> String {
+    if v.is_nan() {
+        "no reading".to_string()
+    } else {
+        format!("{} {what}/s", count_text(v))
+    }
+}
+
+/// "Charging 14.8 W", "Discharging 18.0 W" or "Not charging" for a battery rate in W.
+fn battery_text(w: f32) -> String {
+    if w > 0.05 {
+        format!("Charging {}", watts_text(w))
+    } else if w < -0.05 {
+        format!("Discharging {}", watts_text(-w))
+    } else {
+        "Not charging".to_string()
+    }
+}
+
+/// One line of the Power graph.
+struct PowerRail<'a> {
+    /// In the legend.
+    label: &'static str,
+    /// In the hover readout.
+    short: &'static str,
+    series: &'a Series,
+    color: Color32,
+    dashed: bool,
+}
+
+/// The Power graph's lines: the package, its cores and graphics, memory and the whole machine,
+/// each once it has had a reading; a rail the meter does not report draws nothing, not a line at
+/// 0. The machine is dashed, as it is measured another way (a platform channel or the battery).
+#[allow(clippy::too_many_arguments)]
+fn power_rails<'a>(h: &'a History, pw: &crate::metrics::PowerSample, package: Color32, cores: Color32, gfx: Color32, dram: Color32, system: Color32) -> Vec<PowerRail<'a>> {
+    let system_label = if pw.system_source == Some("battery discharge") { "System (battery)" } else { "System" };
+    [
+        PowerRail { label: "Package", short: "pkg", series: &h.power, color: package, dashed: false },
+        PowerRail { label: "Cores", short: "cores", series: &h.power_cores, color: cores, dashed: false },
+        PowerRail { label: "Graphics", short: "gfx", series: &h.power_gfx, color: gfx, dashed: false },
+        PowerRail { label: "Memory", short: "mem", series: &h.power_dram, color: dram, dashed: false },
+        PowerRail { label: system_label, short: "sys", series: &h.power_system, color: system, dashed: true },
+    ]
+    .into_iter()
+    .filter(|r| has_reading(r.series))
+    .collect()
+}
+
+/// The Power card's facts: each rail now, the package's average over the history and the peak
+/// since start, the package's energy since start, the battery, and channels of no known rail.
+fn power_facts(pw: &crate::metrics::PowerSample, h: &History, peak: Option<&(f32, String)>) -> Vec<(String, String)> {
+    let mut f = Vec::new();
+    let mut put = |k: &str, v: Option<String>| {
+        if let Some(v) = v {
+            f.push((k.to_string(), v));
+        }
+    };
+    put("Package", pw.package_w.map(watts_text));
+    put("Package average", average(&h.power).map(watts_text));
+    put("Peak since start", peak.map(|(w, at)| format!("{} at {at}", watts_text(*w))));
+    put("Package energy since start", pw.package_wh.map(energy_text));
+    put("Cores", pw.cores_w.map(watts_text));
+    put("Graphics", pw.graphics_w.map(watts_text));
+    put("Memory", pw.dram_w.map(watts_text));
+    put("System", pw.system_w.map(|w| pw.system_source.map_or_else(|| watts_text(w), |src| format!("{} \u{b7} {src}", watts_text(w)))));
+    put("Battery", pw.battery_w.map(battery_text));
+    f.extend(pw.other.iter().map(|(name, w)| (name.clone(), watts_text(*w))));
+    f
 }
 
 /// The Thermals chart's vertical axis, top to bottom: the gridlines (quarters of the °C range) in
@@ -1683,6 +1914,48 @@ mod tests {
     }
 
     #[test]
+    fn power_and_paging_axes_read_naturally() {
+        assert_eq!(watt_labels(40.0), ["40 W", "30", "20", "10", "0"]);
+        assert_eq!(watt_labels(10.0), ["10 W", "7.5", "5", "2.5", "0"]);
+        assert_eq!(count_labels(2000.0), ["2000/s", "1500", "1000", "500", "0"]);
+        assert_eq!(count_labels(40_000.0), ["40K/s", "30K", "20K", "10K", "0"]);
+        assert_eq!((count_text(7.5), count_text(1388.4), count_text(12_400.0), count_text(3.1e6)), ("7.5".into(), "1388".into(), "12.4K".into(), "3.1M".into()));
+        assert_eq!(per_sec_or_none(f32::NAN, "faults"), "no reading");
+        assert_eq!(per_sec_or_none(12.0, "faults"), "12 faults/s");
+        assert_eq!((battery_text(14.75), battery_text(-18.0), battery_text(0.0)), ("Charging 14.8 W".into(), "Discharging 18.0 W".into(), "Not charging".into()));
+    }
+
+    /// The Power graph draws a line per rail that has had a reading, never one for a rail the
+    /// meter does not report; the facts name each rail and the battery.
+    #[test]
+    fn power_rails_and_facts_cover_what_was_read() {
+        let mut h = History::new(8);
+        let mut snap = crate::metrics::Snapshot::default();
+        h.push(&snap);
+        snap.power = crate::metrics::PowerSample { package_w: Some(24.6), cores_w: Some(17.6), graphics_w: Some(0.0), battery_w: Some(14.75), package_wh: Some(0.0068), sources: "Energy Meter: 3 channels".into(), ..Default::default() };
+        h.push(&snap);
+        let c = Color32::WHITE;
+        let rails = power_rails(&h, &snap.power, c, c, c, c, c);
+        assert_eq!(rails.iter().map(|r| r.label).collect::<Vec<_>>(), ["Package", "Cores", "Graphics"], "no DRAM or system line without a reading");
+        assert!(!rails.iter().any(|r| r.dashed));
+        let facts = power_facts(&snap.power, &h, Some(&(31.2, "10:42".to_string())));
+        let get = |k: &str| facts.iter().find(|(l, _)| l == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("Package"), Some("24.6 W"));
+        assert_eq!(get("Package average"), Some("24.6 W"), "the gap before is not an average of 0");
+        assert_eq!(get("Peak since start"), Some("31.2 W at 10:42"));
+        assert_eq!(get("Package energy since start"), Some("7 mWh"));
+        assert_eq!(get("Battery"), Some("Charging 14.8 W"));
+        assert_eq!(get("Memory"), None);
+        // On battery the machine's line comes from the discharge rate, dashed.
+        snap.power = crate::metrics::PowerSample { system_w: Some(18.0), system_source: Some("battery discharge"), ..Default::default() };
+        h.push(&snap);
+        let rails = power_rails(&h, &snap.power, c, c, c, c, c);
+        assert!(rails.iter().any(|r| r.label == "System (battery)" && r.dashed));
+        assert_eq!(power_facts(&snap.power, &h, None).iter().find(|(l, _)| l == "System").map(|(_, v)| v.as_str()), Some("18.0 W \u{b7} battery discharge"));
+        assert!(power_facts(&crate::metrics::PowerSample::default(), &History::new(4), None).is_empty());
+    }
+
+    #[test]
     fn pairs_share_one_unit() {
         assert_eq!(bytes_pair(19 << 30, 32 << 30), "19.0 / 32.0 GB");
         assert_eq!(rate_pair(1.2 * 1024.0 * 1024.0, 0.2 * 1024.0 * 1024.0), "\u{2193}1.2 \u{2191}0.2 MB/s");
@@ -1755,9 +2028,8 @@ mod tests {
         let igpu = GpuAdapter { name: "Radeon".into(), ..Default::default() };
         let fmt = |t: f32| format!("{t:.0}\u{b0}C");
         let s = |rows: Vec<(String, String)>| rows.into_iter().map(|(l, v)| format!("{l}={v}")).collect::<Vec<_>>();
-        assert_eq!(s(gpu_temp_facts(&[&nv], false, fmt)), ["Temperature=52\u{b0}C \u{b7} WDDM", "Hot spot=64\u{b0}C \u{b7} HWiNFO"]);
-        assert_eq!(s(gpu_temp_facts(&[&igpu, &nv], true, fmt))[0], "RTX 5070 \u{b7} Temperature=52\u{b0}C \u{b7} WDDM");
-        assert!(gpu_temp_facts(&[&igpu], false, fmt).is_empty(), "no reading, no row");
+        assert_eq!(s(gpu_temp_facts(&[&nv], fmt)), ["Temperature=52\u{b0}C \u{b7} WDDM", "Hot spot=64\u{b0}C \u{b7} HWiNFO"]);
+        assert!(gpu_temp_facts(&[&igpu], fmt).is_empty(), "no reading, no row");
     }
 
     #[test]

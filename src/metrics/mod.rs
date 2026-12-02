@@ -21,19 +21,28 @@
 //!   GPU temperature: NVML while it is open, else the driver's report to Windows
 //!   (`D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERPERFDATA)` by LUID; on a machine with a battery
 //!   an idle GPU driving no display is not asked, see `common::wddm_poll`); hot spot and memory
-//!   temperatures from HWiNFO's shared memory when it runs, matched to a GPU by name.
+//!   temperatures from the driver's own library under the same rule ([`gpu_vendor`]: NVAPI, Intel
+//!   IGCL, AMD ADL); the integrated GPU's from Intel Dynamic Tuning ([`dtt`]); then HWiNFO's
+//!   shared memory when it runs, matched to a GPU by name.
 //! * Thermal: PDH `\Thermal Zone Information(*)\Temperature` (ACPI firmware zones, Kelvin); CPU
-//!   temperature from the PawnIO driver when switched on in Settings ([`pawnio`]), else from
-//!   HWiNFO's shared memory ([`hwinfo`]).
+//!   temperature from the PawnIO driver when switched on in Settings ([`pawnio`]), else from Intel
+//!   Dynamic Tuning's service ([`dtt`]), else from HWiNFO's shared memory ([`hwinfo`]).
+//! * Power: PDH `\Energy Meter(*)\Energy` and `\Energy Meter(*)\Time`, the processor's RAPL
+//!   energy counters as Windows' Energy Metering Interface publishes them (no elevation; see
+//!   [`power`]); the battery's rate from `CallNtPowerInformation(SystemBatteryState)`.
+//! * Paging: PDH `\Memory\Page Reads/sec` (hard faults) and `\Memory\Pages Input/sec`.
 //! * Processes: `NtQuerySystemInformation(SystemProcessInformation)`.
 
 pub mod common;
 pub mod cost;
 pub mod drm_fdinfo;
+pub mod dtt;
+pub mod gpu_vendor;
 pub mod hwinfo;
 #[cfg(target_os = "linux")]
 mod drm_clients;
 pub mod pawnio;
+pub mod power;
 pub mod procfs;
 #[cfg(any(windows, target_os = "linux"))]
 mod nvml;
@@ -104,6 +113,11 @@ pub struct MemorySample {
     pub swap_total: Option<u64>,
     /// Page file / swap bytes in use, when known.
     pub swap_used: Option<u64>,
+    /// Hard faults per second: reads from disk to resolve a page fault (Windows
+    /// `\Memory\Page Reads/sec`; one read can bring in several pages). None where not read.
+    pub hard_faults_ps: Option<f32>,
+    /// Pages read from disk per second to resolve hard faults (Windows `\Memory\Pages Input/sec`).
+    pub pages_in_ps: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -202,10 +216,40 @@ pub struct GpuAdapter {
     pub temperature_c: Option<f32>,
     /// Each temperature a source reports for this GPU, one per kind; none is a 0 °C placeholder.
     pub temps: Vec<GpuTemp>,
+    /// Board power (NVML), or for an integrated GPU the processor's graphics rail (RAPL PP1).
     pub power_w: Option<f32>,
     pub clock_mhz: Option<u32>,
     /// Its figures cover only the processes TMOP could read ([`GpuSample::note`] says so).
     pub partial: bool,
+    /// Integrated in the processor or a GPU of its own, where the system says.
+    pub kind: GpuKind,
+}
+
+/// Where a GPU sits, as the system reports it (Windows: DXCore's `IsIntegrated` and
+/// `IsDetachable` adapter properties).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuKind {
+    /// Not reported.
+    #[default]
+    Unknown,
+    /// Part of the processor, using system memory.
+    Integrated,
+    /// A GPU of its own, with its own memory.
+    Discrete,
+    /// A discrete GPU that can be unplugged (an eGPU enclosure).
+    External,
+}
+
+impl GpuKind {
+    /// "Integrated", "Discrete", "External"; None when unknown.
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            GpuKind::Unknown => None,
+            GpuKind::Integrated => Some("Integrated"),
+            GpuKind::Discrete => Some("Discrete"),
+            GpuKind::External => Some("External"),
+        }
+    }
 }
 
 impl GpuAdapter {
@@ -348,9 +392,48 @@ impl ThermalSample {
     }
 }
 
+/// Power draw in watts. A rail its source does not report is `None`, never 0; on Windows the
+/// rails come from the processor's RAPL energy counters ([`power`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PowerSample {
+    /// The CPU package (RAPL "PKG"), summed over sockets.
+    pub package_w: Option<f32>,
+    /// The CPU cores (RAPL "PP0"), part of the package.
+    pub cores_w: Option<f32>,
+    /// The processor's integrated graphics (RAPL "PP1"), part of the package.
+    pub graphics_w: Option<f32>,
+    /// Memory (RAPL "DRAM").
+    pub dram_w: Option<f32>,
+    /// The whole machine: a platform channel (RAPL "PSYS") or, on battery, its discharge rate.
+    pub system_w: Option<f32>,
+    /// What [`PowerSample::system_w`] measures: "platform (PSYS)" or "battery discharge".
+    pub system_source: Option<&'static str>,
+    /// Energy-meter channels of no known rail, by name.
+    pub other: Vec<(String, f32)>,
+    /// The battery's rate: positive while charging, negative while discharging. None without a
+    /// battery or while its rate is unknown.
+    pub battery_w: Option<f32>,
+    /// Energy the CPU package used since TMOP started, in watt-hours.
+    pub package_wh: Option<f64>,
+    /// Which sources were read: "Energy Meter: 3 channels · battery".
+    pub sources: String,
+}
+
+impl PowerSample {
+    /// The headline figure: the package, else the whole machine.
+    pub fn headline_w(&self) -> Option<f32> {
+        self.package_w.or(self.system_w)
+    }
+
+    /// Whether any power reading is there.
+    pub fn any(&self) -> bool {
+        self.headline_w().is_some() || self.cores_w.is_some() || self.graphics_w.is_some() || self.dram_w.is_some() || !self.other.is_empty()
+    }
+}
+
 /// Windows' hint where no temperature source is available (see [`Sources::thermal_hint`]).
 pub const WINDOWS_THERMAL_HINT: &str =
-    "For CPU temperature, see PawnIO in Settings \u{2192} General, or HWiNFO's Shared Memory Support";
+    "For CPU temperature: Intel Dynamic Tuning (on Intel laptops), PawnIO in Settings \u{2192} General, or HWiNFO's Shared Memory Support";
 
 /// How the UI names a backend's sources and gaps; each backend exports one as `SOURCES`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,6 +516,7 @@ pub struct Snapshot {
     pub network: NetworkSample,
     pub gpu: GpuSample,
     pub thermal: ThermalSample,
+    pub power: PowerSample,
     pub uptime: Duration,
     pub process_count: usize,
     pub thread_count: usize,
@@ -521,6 +605,16 @@ pub struct History {
     pub clock_max: Series,
     /// Used physical memory in bytes.
     pub memory_bytes: Series,
+    /// Hard faults and pages read from disk per second (NaN: not read).
+    pub hard_faults: Series,
+    pub pages_in: Series,
+    /// Power in watts of the CPU package, its cores, its graphics, memory and the whole machine
+    /// ([`PowerSample`]); NaN where the rail has no reading.
+    pub power: Series,
+    pub power_cores: Series,
+    pub power_gfx: Series,
+    pub power_dram: Series,
+    pub power_system: Series,
     /// When each sample was taken, oldest first (#201). Every series above is pushed once per
     /// sample, so the newest value of each lines up with the newest stamp, the one before with
     /// the stamp before, and so on; a series that started later is just shorter.
@@ -734,6 +828,13 @@ impl History {
             clock: s(),
             clock_max: s(),
             memory_bytes: s(),
+            hard_faults: s(),
+            pages_in: s(),
+            power: s(),
+            power_cores: s(),
+            power_gfx: s(),
+            power_dram: s(),
+            power_system: s(),
             times: VecDeque::with_capacity(capacity),
             step: 0.0,
             last_interval: None,
@@ -819,6 +920,16 @@ impl History {
         self.clock.push(snap.cpu.current_mhz.unwrap_or(0) as f32);
         self.clock_max.push(snap.cpu.per_core_mhz.iter().copied().max().unwrap_or(0) as f32);
         self.memory_bytes.push(snap.memory.total.saturating_sub(snap.memory.available) as f32);
+        // Like the temperature: no reading is a gap, not 0.
+        let gap = |v: Option<f32>| v.unwrap_or(f32::NAN);
+        self.hard_faults.push(gap(snap.memory.hard_faults_ps));
+        self.pages_in.push(gap(snap.memory.pages_in_ps));
+        let pw = &snap.power;
+        self.power.push(gap(pw.package_w));
+        self.power_cores.push(gap(pw.cores_w));
+        self.power_gfx.push(gap(pw.graphics_w));
+        self.power_dram.push(gap(pw.dram_w));
+        self.power_system.push(gap(pw.system_w));
     }
 
     pub fn resize(&mut self, capacity: usize) {
@@ -836,6 +947,13 @@ impl History {
             &mut self.clock,
             &mut self.clock_max,
             &mut self.memory_bytes,
+            &mut self.hard_faults,
+            &mut self.pages_in,
+            &mut self.power,
+            &mut self.power_cores,
+            &mut self.power_gfx,
+            &mut self.power_dram,
+            &mut self.power_system,
         ] {
             s.resize(capacity);
         }
@@ -1197,6 +1315,31 @@ mod tests {
         assert_eq!(h.clock_max.values.iter().copied().collect::<Vec<_>>(), vec![4200.0, 3900.0, 0.0]);
         h.resize(2);
         assert_eq!((h.clock.capacity, h.clock_max.capacity), (2, 2));
+    }
+
+    /// Power rails and paging rates without a reading are gaps (NaN), not 0, so a machine without
+    /// a meter draws no flat line at 0 W.
+    #[test]
+    fn power_and_paging_history_keep_gaps_for_missing_readings() {
+        let mut h = History::new(8);
+        h.push(&Snapshot::default());
+        let snap = Snapshot {
+            power: PowerSample { package_w: Some(21.5), cores_w: Some(14.0), system_w: Some(30.0), ..Default::default() },
+            memory: MemorySample { hard_faults_ps: Some(12.0), pages_in_ps: Some(40.0), ..Default::default() },
+            ..Default::default()
+        };
+        h.push(&snap);
+        for s in [&h.power, &h.power_cores, &h.power_gfx, &h.power_dram, &h.power_system, &h.hard_faults, &h.pages_in] {
+            assert!(s.values[0].is_nan(), "the first sample had no reading");
+        }
+        assert_eq!((h.power.last(), h.power_cores.last(), h.power_system.last()), (21.5, 14.0, 30.0));
+        assert!(h.power_gfx.last().is_nan() && h.power_dram.last().is_nan(), "rails the meter does not report stay gaps");
+        assert_eq!((h.hard_faults.last(), h.pages_in.last()), (12.0, 40.0));
+        assert_eq!(h.power.max(), 21.5, "a gap does not count as a value");
+        h.resize(2);
+        assert_eq!((h.power_system.capacity, h.pages_in.capacity), (2, 2));
+        assert!(snap.power.any() && !PowerSample::default().any());
+        assert_eq!(PowerSample { system_w: Some(9.0), ..Default::default() }.headline_w(), Some(9.0), "without a package rail: the machine");
     }
 
     #[test]

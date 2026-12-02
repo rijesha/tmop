@@ -69,9 +69,10 @@ fn pairs(v: &[(String, f32)], unit: &str) -> String {
 fn adapter_text(a: &tmop::metrics::GpuAdapter) -> String {
     let temps = if a.temps.is_empty() { "n/a".to_string() } else { a.temps.iter().map(|t| format!("{} {:.1} C ({})", t.kind.label(), t.c, t.source)).collect::<Vec<_>>().join(", ") };
     format!(
-        "id {}  name {}  utilization {:.1}%  engines {}  dedicated {} / {} bytes  shared {} / {} bytes  temps {temps}  power {} W  clock {} MHz",
+        "id {}  name {}  kind {}  utilization {:.1}%  engines {}  dedicated {} / {} bytes  shared {} / {} bytes  temps {temps}  power {} W  clock {} MHz",
         a.id,
         a.name,
+        opt(a.kind.label()),
         a.utilization_pct,
         pairs(&a.engines, "%"),
         opt(a.dedicated_used),
@@ -110,6 +111,8 @@ fn dump(out: &mut dyn Write) -> io::Result<()> {
     if !cfg!(windows) {
         writeln!(out, "Swap     {} / {} bytes  commit {} / {}", opt(s.memory.swap_used), opt(s.memory.swap_total), opt(s.memory.commit_used), opt(s.memory.commit_limit))?;
     }
+    let per_sec = |v: Option<f32>| opt(v.map(|v| format!("{v:.0}")));
+    writeln!(out, "Paging   hard faults/s {}  pages in/s {}", per_sec(s.memory.hard_faults_ps), per_sec(s.memory.pages_in_ps))?;
     writeln!(out, "Disk     {:5.1}%  read {:.0} B/s  write {:.0} B/s", s.disk.active_pct, s.disk.read_bps, s.disk.write_bps)?;
     for d in &s.disk.drives {
         let space = d.space.map(|(used, total)| format!("  {used} / {total} bytes")).unwrap_or_default();
@@ -129,6 +132,24 @@ fn dump(out: &mut dyn Write) -> io::Result<()> {
     let gpu_temps: Vec<(String, f32)> = s.thermal.gpu.iter().map(|g| (g.label.clone(), g.c)).collect();
     let hottest = s.thermal.hottest().map(|h| format!("{} {:.1} C ({})", h.what, h.c, h.source));
     writeln!(out, "Thermal  {}  cpu {}  gpu {}  hottest {}  [{}]", pairs(&s.thermal.zones, " C"), opt(cpu_temp), pairs(&gpu_temps, " C"), opt(hottest), s.thermal.sources)?;
+    let pw = &s.power;
+    let w = |v: Option<f32>| opt(v.map(|v| format!("{v:.2}")));
+    let system = match pw.system_source {
+        Some(src) => format!("{} W ({src})", w(pw.system_w)),
+        None => format!("{} W", w(pw.system_w)),
+    };
+    let other = if pw.other.is_empty() { String::new() } else { format!("  other {}", pairs(&pw.other, " W")) };
+    writeln!(
+        out,
+        "Power    package {} W  cores {} W  graphics {} W  dram {} W  system {system}  battery {} W  package energy {} Wh{other}  [{}]",
+        w(pw.package_w),
+        w(pw.cores_w),
+        w(pw.graphics_w),
+        w(pw.dram_w),
+        w(pw.battery_w),
+        opt(pw.package_wh.map(|wh| format!("{wh:.4}"))),
+        if pw.sources.is_empty() { "no source" } else { pw.sources.as_str() },
+    )?;
     let handles = s.handle_count.map(|h| format!(", {h} {}", tmop::metrics::SOURCES.handles.to_lowercase())).unwrap_or_default();
     writeln!(out, "Procs    {} processes, {} threads{handles}", s.process_count, s.thread_count)?;
     let mut top: Vec<_> = procs.iter().collect();
@@ -384,12 +405,10 @@ fn main() -> eframe::Result<()> {
         } else {
             None
         },
-        bench: value(&["--bench="]).map(|v| {
-            if v == "all" {
-                tmop::pro::bench::Test::ALL.to_vec()
-            } else {
-                v.split(',').filter_map(tmop::pro::bench::Test::from_id).collect()
-            }
+        bench: value(&["--bench="]).map(|v| match v.as_str() {
+            "all" => tmop::pro::bench::Test::QUICK.to_vec(),
+            "sustained" => tmop::pro::bench::Test::SUSTAINED.to_vec(),
+            _ => v.split(',').filter_map(tmop::pro::bench::Test::from_id).collect(),
         }),
         disk_scan: value(&["--disk-scan=", "--disk-root="]).map(std::path::PathBuf::from),
         docker_terminal: value(&["--docker-terminal="]).and_then(|v| {

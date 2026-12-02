@@ -91,8 +91,27 @@ pub fn reading(q: Quadrant, fd: &FrameData<'_>, fahrenheit: bool) -> Reading {
             },
             None => Reading { quadrant: q, fraction: None, text: "N/A".into(), aux: "no sensor".into() },
         },
-        Quadrant::Power => Reading { quadrant: q, fraction: None, text: "N/A".into(), aux: String::new() },
+        // The package where the energy meter reports it, else the machine on battery.
+        Quadrant::Power => match s.power.headline_w() {
+            Some(w) => {
+                let top = power_series(fd.hist).1;
+                Reading {
+                    quadrant: q,
+                    fraction: Some((w / top).clamp(0.0, 1.0)),
+                    text: crate::metrics::power::watts_text(w),
+                    aux: if s.power.package_w.is_some() { "CPU package".into() } else { "system \u{b7} battery".into() },
+                }
+            }
+            None => Reading { quadrant: q, fraction: None, text: "N/A".into(), aux: "no meter".into() },
+        },
     }
+}
+
+/// The power history the POWER tile draws, and its scale: the package where it has readings,
+/// else the machine's (battery) line.
+fn power_series(h: &crate::metrics::History) -> (&Series, f32) {
+    let series = if h.power.values.iter().any(|v| !v.is_nan()) { &h.power } else { &h.power_system };
+    (series, crate::metrics::power::axis_ceiling(series.max()))
 }
 
 /// What the TEMP tile's reading is and where it comes from: "CPU · PawnIO", "GPU · WDDM"; a zone
@@ -113,7 +132,8 @@ fn series_for<'a>(fd: &'a FrameData<'_>, q: Quadrant, scratch: &'a mut Series) -
         Quadrant::Gpu => (&h.gpu, 100.0),
         Quadrant::Disk => (&h.disk, 100.0),
         Quadrant::Thermal => (&h.thermal, 100.0),
-        Quadrant::Network | Quadrant::Power => {
+        Quadrant::Power => power_series(h),
+        Quadrant::Network => {
             *scratch = Series::new(h.net_rx.capacity);
             for (a, b) in h.net_rx.values.iter().zip(&h.net_tx.values) {
                 scratch.push(a + b);

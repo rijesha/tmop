@@ -29,6 +29,19 @@ fn dump_prints_the_cpu_line() {
     assert!(stdout.lines().next().is_some_and(|l| l.starts_with("CPU")), "first line: {stdout}");
 }
 
+/// Every platform prints the Power and Paging lines, with `n/a` for what it does not read.
+#[test]
+fn dump_prints_the_power_and_paging_lines() {
+    let out = dump().stdout(Stdio::piped()).stderr(Stdio::piped()).output().expect("run TMOP --dump");
+    assert!(out.status.success(), "exit status {:?}", out.status);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = |prefix: &str| stdout.lines().find(|l| l.starts_with(prefix)).map(str::to_string);
+    let power = line("Power ").unwrap_or_else(|| panic!("no Power line: {stdout}"));
+    assert!(power.contains("package ") && power.contains(" W") && power.ends_with(']'), "{power}");
+    let paging = line("Paging ").unwrap_or_else(|| panic!("no Paging line: {stdout}"));
+    assert!(paging.contains("hard faults/s ") && paging.contains("pages in/s "), "{paging}");
+}
+
 #[test]
 fn dump_prints_values_not_rust_debug_syntax() {
     let out = dump().stdout(Stdio::piped()).stderr(Stdio::piped()).output().expect("run TMOP --dump");
